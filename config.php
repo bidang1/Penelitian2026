@@ -38,11 +38,26 @@ define('APP_VERSION', '1.1.0');
 // Optional API key for ESP8266 direct requests
 define('DEVICE_API_KEY', $readEnv('DEVICE_API_KEY', ''));
 
+// EMQX Cloud / Serverless MQTT Broker settings
+defined('EMQX_HOST')           || define('EMQX_HOST', $readEnv('EMQX_HOST', 'y03dca09.ala.asia-southeast1.emqxsl.com'));
+defined('EMQX_MQTT_PORT')      || define('EMQX_MQTT_PORT', (int)$readEnv('EMQX_MQTT_PORT', 8883));
+defined('EMQX_WS_PORT')        || define('EMQX_WS_PORT', (int)$readEnv('EMQX_WS_PORT', 8084));
+defined('EMQX_API_URL')        || define('EMQX_API_URL', $readEnv('EMQX_API_URL', 'https://y03dca09.ala.asia-southeast1.emqxsl.com:8443/api/v5'));
+defined('EMQX_API_KEY')        || define('EMQX_API_KEY', $readEnv('EMQX_API_KEY', ''));
+defined('EMQX_API_SECRET')     || define('EMQX_API_SECRET', $readEnv('EMQX_API_SECRET', ''));
+defined('EMQX_WEB_USER')       || define('EMQX_WEB_USER', $readEnv('EMQX_WEB_USER', ''));
+defined('EMQX_WEB_PASS')       || define('EMQX_WEB_PASS', $readEnv('EMQX_WEB_PASS', ''));
+defined('EMQX_WEBHOOK_SECRET') || define('EMQX_WEBHOOK_SECRET', $readEnv('EMQX_WEBHOOK_SECRET', ''));
+defined('MQTT_TOPIC_PREFIX')   || define('MQTT_TOPIC_PREFIX', $readEnv('MQTT_TOPIC_PREFIX', 'himatif/presensi'));
+
 // --- Timezone ---
 date_default_timezone_set('Asia/Jakarta');
 
 // --- Security Response Headers ---
 function setSecurityHeaders() {
+    if (PHP_SAPI === 'cli') {
+        return;
+    }
     header('X-Content-Type-Options: nosniff');
     header('X-Frame-Options: SAMEORIGIN');
     header('X-XSS-Protection: 1; mode=block');
@@ -69,12 +84,14 @@ function getDB() {
             if (!$tablesChecked) {
                 $tablesChecked = true;
                 try {
-                    $chkTable    = $pdo->query("SHOW TABLES LIKE 'event_committees'")->fetch();
-                    $chkTelat    = $pdo->query("SHOW COLUMNS FROM `attendance` LIKE 'telat'")->fetch();
-                    $chkAudience = $pdo->query("SHOW COLUMNS FROM `events` LIKE 'target_audience'")->fetch();
-                    $chkCategory = $pdo->query("SHOW COLUMNS FROM `students` LIKE 'category'")->fetch();
+                    $chkTable       = $pdo->query("SHOW TABLES LIKE 'event_committees'")->fetch();
+                    $chkSettings    = $pdo->query("SHOW TABLES LIKE 'app_settings'")->fetch();
+                    $chkMqttMetrics = $pdo->query("SHOW TABLES LIKE 'mqtt_metrics'")->fetch();
+                    $chkTelat       = $pdo->query("SHOW COLUMNS FROM `attendance` LIKE 'telat'")->fetch();
+                    $chkAudience    = $pdo->query("SHOW COLUMNS FROM `events` LIKE 'target_audience'")->fetch();
+                    $chkCategory    = $pdo->query("SHOW COLUMNS FROM `students` LIKE 'category'")->fetch();
 
-                    if (!$chkTable || !$chkTelat || !$chkAudience || !$chkCategory || !empty($_GET['init_tables'])) {
+                    if (!$chkTable || !$chkSettings || !$chkMqttMetrics || !$chkTelat || !$chkAudience || !$chkCategory || !empty($_GET['init_tables'])) {
                         ensureDatabaseTables($pdo);
                     }
                 } catch (\Throwable $eChk) {
@@ -279,6 +296,40 @@ function ensureDatabaseTables($pdo) {
                   UNIQUE KEY `uniq_event_student` (`event_id`, `student_id`),
                   KEY `idx_event_comm` (`event_id`),
                   KEY `idx_student_comm` (`student_id`)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            ");
+        } catch (\Throwable $e) {}
+
+        // Migration: buat tabel app_settings untuk menyimpan konfigurasi runtime (misal sesi aktif)
+        try {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS `app_settings` (
+                  `setting_key` VARCHAR(64) NOT NULL PRIMARY KEY,
+                  `setting_value` TEXT NOT NULL,
+                  `updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+            ");
+        } catch (\Throwable $e) {}
+
+        // Migration: buat tabel mqtt_metrics untuk telemetri latensi dan payload MQTT
+        try {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS `mqtt_metrics` (
+                  `id` INT(11) NOT NULL AUTO_INCREMENT PRIMARY KEY,
+                  `req_id` INT(11) NOT NULL DEFAULT 0,
+                  `device_id` VARCHAR(64) NOT NULL DEFAULT '',
+                  `uid` VARCHAR(50) NOT NULL DEFAULT '',
+                  `tap_status` VARCHAR(32) NOT NULL DEFAULT '',
+                  `qos` TINYINT(1) NOT NULL DEFAULT 1,
+                  `payload_bytes` INT(11) NOT NULL DEFAULT 0,
+                  `server_process_ms` DECIMAL(8,2) NOT NULL DEFAULT 0,
+                  `emqx_publish_ms` DECIMAL(8,2) NOT NULL DEFAULT 0,
+                  `esp_rtt_ms` INT(11) DEFAULT NULL,
+                  `esp_free_heap` INT(11) DEFAULT NULL,
+                  `esp_rssi` INT(11) DEFAULT NULL,
+                  `created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  KEY `idx_device_req` (`device_id`, `req_id`),
+                  KEY `idx_created_at` (`created_at`)
                 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
             ");
         } catch (\Throwable $e) {}
