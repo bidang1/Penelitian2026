@@ -61,6 +61,7 @@ const state = {
   selectedDate: getLocalDateString(),
   students: [],
   attendance: [],
+  rekapAttendance: [],
   unknownCards: [],
   events: [],
   activeEvent: null,
@@ -141,6 +142,7 @@ async function onSessionChange(sessionId) {
 
 function updateActiveSessionDisplay(sessionData) {
   if (!sessionData) return;
+  const prevId = state.activeSession?.id;
   const id = typeof sessionData === 'object' ? (sessionData.id || 'sesi_1') : String(sessionData || 'sesi_1');
   const name = (typeof sessionData === 'object' && sessionData.name) ? sessionData.name : (SESSION_CONFIG[id] || id);
   const status = (typeof sessionData === 'object' && sessionData.status) ? sessionData.status : 'aktif';
@@ -164,6 +166,10 @@ function updateActiveSessionDisplay(sessionData) {
       statusBadge.textContent = 'BUKA (AKTIF)';
       statusBadge.title = 'Sesi dibuka: Mahasiswa yang tap saat ini tercatat HADIR tepat waktu';
     }
+  }
+
+  if (prevId !== id && state.currentPanel === 'dashboard') {
+    updateDashboardUI();
   }
 }
 
@@ -1004,7 +1010,7 @@ async function loadRekap() {
     if (categoryFilter) {
       records = records.filter(r => (r.category || 'Anggota') === categoryFilter);
     }
-    state.attendance = records;
+    state.rekapAttendance = records;
     const summary = categoryFilter
       ? { total_hadir: new Set(records.map(r => r.uid)).size, total_mhs: data.total_mhs || 0 }
       : data;
@@ -1356,7 +1362,7 @@ async function exportAttendance(format = 'csv') {
       logsFiltered = data.data;
     }
   } catch (e) {
-    logsFiltered = (state.attendance || []).filter(l => (l.date || l.tap_date) === date);
+    logsFiltered = (state.rekapAttendance || []).filter(l => (l.date || l.tap_date) === date);
     if (sessionFilter) {
       logsFiltered = logsFiltered.filter(l => (l.session_id || 'sesi_1') === sessionFilter);
     }
