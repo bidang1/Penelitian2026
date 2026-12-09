@@ -22,7 +22,7 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
   <meta charset="UTF-8">
   <base href="<?= htmlspecialchars($baseUrl) ?>">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sistem Presensi HIMATIF - RFID / ESP8266</title>
+  <title>Sistem Presensi HIMATIF - ESP8266 + RFID • EMQX MQTT</title>
   <meta name="description" content="Dashboard Presensi Mahasiswa Berbasis RFID dan IoT ESP8266 HIMATIF UMS">
   <link rel="icon" type="image/x-icon" href="assets/Image/favicon.ico?v=2">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/Image/favicon-32x32.png?v=2">
@@ -49,7 +49,7 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
           <h1 class="sidebar-brand-title">Sistem Presensi</h1>
         </div>
       </div>
-      <div class="version">ESP8266 + RFID • Proker HIMA</div>
+      <div class="version">ESP8266 + RFID • EMQX MQTT</div>
     </div>
 
     <nav class="sidebar-nav">
@@ -204,6 +204,45 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
         </div>
         <div class="attendance-bar">
           <div class="attendance-bar-fill" id="bar-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <!-- Telemetri & Benchmark EMQX MQTT -->
+      <div class="card" id="mqtt-benchmark-card">
+        <div class="card-header">
+          <div class="card-title" style="flex-wrap: wrap;">
+            <span>Benchmark Protokol EMQX MQTT</span>
+            <span class="badge font-mono text-xs" id="mqtt-conn-badge">MENGHUBUNGKAN...</span>
+          </div>
+          <div class="flex gap-2" style="flex-wrap: wrap;">
+            <button type="button" class="btn btn-secondary btn-xs" onclick="exportMqttMetricsCsv()" aria-label="Export CSV metrik benchmark EMQX MQTT">Export CSV Metrik</button>
+            <button type="button" class="btn btn-danger btn-xs" onclick="resetMqttMetrics()" aria-label="Reset log uji benchmark EMQX MQTT">Reset Log Uji</button>
+          </div>
+        </div>
+        <div style="padding: 16px 20px;">
+          <div id="mqtt-metrics-grid" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px;">
+            <div style="border: 2px solid #000; background: var(--bg-alt); padding: 10px 12px; box-shadow: 2px 2px 0px #000;">
+              <div class="text-xs font-mono font-bold text-secondary" style="text-transform: uppercase;">Total Sampel</div>
+              <div class="font-mono font-bold mt-1" id="metric-count" style="font-size: 20px;">0</div>
+            </div>
+            <div style="border: 2px solid #000; background: var(--bg-alt); padding: 10px 12px; box-shadow: 2px 2px 0px #000;">
+              <div class="text-xs font-mono font-bold text-secondary" style="text-transform: uppercase;">Rata-rata RTT ESP</div>
+              <div class="font-mono font-bold mt-1" id="metric-avg-rtt" style="font-size: 20px;">-</div>
+            </div>
+            <div style="border: 2px solid #000; background: var(--bg-alt); padding: 10px 12px; box-shadow: 2px 2px 0px #000;">
+              <div class="text-xs font-mono font-bold text-secondary" style="text-transform: uppercase;">Proses Server</div>
+              <div class="font-mono font-bold mt-1" id="metric-avg-server" style="font-size: 20px;">-</div>
+            </div>
+            <div style="border: 2px solid #000; background: var(--bg-alt); padding: 10px 12px; box-shadow: 2px 2px 0px #000;">
+              <div class="text-xs font-mono font-bold text-secondary" style="text-transform: uppercase;">Ukuran Payload</div>
+              <div class="font-mono font-bold mt-1" id="metric-avg-payload" style="font-size: 20px;">-</div>
+            </div>
+            <div style="border: 2px solid #000; background: var(--bg-alt); padding: 10px 12px; box-shadow: 2px 2px 0px #000;">
+              <div class="text-xs font-mono font-bold text-secondary" style="text-transform: uppercase;">Free Heap ESP</div>
+              <div class="font-mono font-bold mt-1" id="metric-avg-heap" style="font-size: 20px;">-</div>
+            </div>
+          </div>
+          <div class="text-xs font-mono text-muted mt-2" id="mqtt-metrics-status" role="status" aria-live="polite">Memuat data benchmark EMQX MQTT...</div>
         </div>
       </div>
 
@@ -870,7 +909,8 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
 <div class="toast-container" id="toast-container"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js" defer></script>
 <script src="assets/app.js?v=<?= @filemtime(__DIR__ . '/assets/app.js') ?: time() ?>" defer></script>
-<script type="module" src="assets/firebase-service.js?v=<?= @filemtime(__DIR__ . '/assets/firebase-service.js') ?: time() ?>"></script>
+<script src="assets/mqtt-service.js?v=<?= @filemtime(__DIR__ . '/assets/mqtt-service.js') ?: time() ?>" defer></script>
 </body>
 </html>
