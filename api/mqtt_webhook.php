@@ -96,6 +96,14 @@ function processMqttTap(PDO $db, array $payload, int $payloadBytes, callable $pu
     }
 
     $uid   = strtoupper(trim((string)($payload['uid'] ?? '')));
+    if ($uid === '') {
+        return [
+            'success' => false,
+            'status'  => 'invalid',
+            'message' => 'UID kosong',
+        ];
+    }
+
     $reqId = (int)($payload['req_id'] ?? 0);
     $heap  = (isset($payload['heap']) && $payload['heap'] !== '' && is_numeric($payload['heap'])) ? (int)$payload['heap'] : null;
     $rssi  = (isset($payload['rssi']) && $payload['rssi'] !== '' && is_numeric($payload['rssi'])) ? (int)$payload['rssi'] : null;
@@ -151,6 +159,32 @@ function processMqttTap(PDO $db, array $payload, int $payloadBytes, callable $pu
     ): array {
         $serverProcessMs = round((microtime(true) - $start) * 1000, 2);
 
+        // Insert metric row before publishing response so ESP8266 RTT telemetry always finds it
+        $metricId = 0;
+        try {
+            $stmtMetric = $db->prepare('
+                INSERT INTO mqtt_metrics (
+                    req_id, device_id, uid, tap_status, qos, payload_bytes,
+                    server_process_ms, emqx_publish_ms, esp_free_heap, esp_rssi
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ');
+            $stmtMetric->execute([
+                $reqId,
+                $deviceId,
+                $uid,
+                $status,
+                $qos,
+                $payloadBytes,
+                $serverProcessMs,
+                0.0,
+                $heap,
+                $rssi,
+            ]);
+            $metricId = (int)$db->lastInsertId();
+        } catch (\Throwable $e) {
+            error_log('mqtt_metrics insert failed: ' . $e->getMessage());
+        }
+
         $responsePayload = [
             'req_id'     => $reqId,
             'status'     => $status,
@@ -169,6 +203,15 @@ function processMqttTap(PDO $db, array $payload, int $payloadBytes, callable $pu
 
         $pubResp = $publisher($prefix . '/response/' . $deviceId, $responsePayload, 1, false);
         $emqxPublishMs = is_array($pubResp) ? (float)($pubResp['publish_ms'] ?? 0.0) : 0.0;
+
+        if ($metricId > 0) {
+            try {
+                $stmtUpdatePub = $db->prepare('UPDATE mqtt_metrics SET emqx_publish_ms = ? WHERE id = ?');
+                $stmtUpdatePub->execute([$emqxPublishMs, $metricId]);
+            } catch (\Throwable $e) {
+                error_log('mqtt_metrics publish_ms update failed: ' . $e->getMessage());
+            }
+        }
 
         $livePayload = [
             'type'       => 'tap',
@@ -197,30 +240,6 @@ function processMqttTap(PDO $db, array $payload, int $payloadBytes, callable $pu
         ];
 
         $pubLive = $publisher($prefix . '/live', $livePayload, 1, false);
-
-        // Metrics failure must never fail attendance recording
-        try {
-            $stmtMetric = $db->prepare('
-                INSERT INTO mqtt_metrics (
-                    req_id, device_id, uid, tap_status, qos, payload_bytes,
-                    server_process_ms, emqx_publish_ms, esp_free_heap, esp_rssi
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ');
-            $stmtMetric->execute([
-                $reqId,
-                $deviceId,
-                $uid,
-                $status,
-                $qos,
-                $payloadBytes,
-                $serverProcessMs,
-                $emqxPublishMs,
-                $heap,
-                $rssi,
-            ]);
-        } catch (\Throwable $e) {
-            error_log('mqtt_metrics insert failed: ' . $e->getMessage());
-        }
 
         return [
             'success'           => true,
@@ -452,6 +471,34 @@ function processMqttRtt(PDO $db, array $payload): bool
     return $stmtUpd->rowCount() > 0;
 }
 
+/**
+ * Route an inbound EMQX webhook topic using an explicit allowlist.
+ * Non-allowlisted topics are ignored without touching DB or publishing.
+ */
+function routeWebhookMessage(PDO $db, string $topic, array $payload, int $payloadBytes, callable $publisher): array
+{
+    $prefix = defined('MQTT_TOPIC_PREFIX') ? rtrim((string)MQTT_TOPIC_PREFIX, '/') : 'himatif/presensi';
+
+    if ($topic === $prefix . '/metrics/rtt') {
+        $updated = processMqttRtt($db, $payload);
+        return [
+            'success' => true,
+            'type'    => 'rtt',
+            'updated' => $updated,
+        ];
+    }
+
+    if ($topic === $prefix . '/tap') {
+        return processMqttTap($db, $payload, $payloadBytes, $publisher);
+    }
+
+    return [
+        'success' => true,
+        'ignored' => true,
+        'topic'   => $topic,
+    ];
+}
+
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
     if (PHP_SAPI !== 'cli') {
         header('Content-Type: application/json; charset=UTF-8');
@@ -485,23 +532,23 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
     }
 
     try {
-        $db = getDB();
         $topic = $envelope['topic'];
+        $prefix = defined('MQTT_TOPIC_PREFIX') ? rtrim((string)MQTT_TOPIC_PREFIX, '/') : 'himatif/presensi';
 
-        if (str_ends_with($topic, '/metrics/rtt')) {
-            $updated = processMqttRtt($db, $envelope['payload']);
+        if ($topic !== $prefix . '/metrics/rtt' && $topic !== $prefix . '/tap') {
             sendJSON([
                 'success' => true,
-                'type'    => 'rtt',
-                'updated' => $updated,
+                'ignored' => true,
+                'topic'   => $topic,
             ]);
         }
 
+        $db = getDB();
         $publisher = static function (string $t, array|string $p, int $q = 1, bool $r = false): array {
             return emqxPublish($t, $p, $q, $r);
         };
 
-        $result = processMqttTap($db, $envelope['payload'], $envelope['payload_bytes'], $publisher);
+        $result = routeWebhookMessage($db, $topic, $envelope['payload'], $envelope['payload_bytes'], $publisher);
         sendJSON($result);
     } catch (\Throwable $e) {
         error_log('MQTT webhook error: ' . $e->getMessage());

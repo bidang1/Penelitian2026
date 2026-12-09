@@ -25,7 +25,7 @@ AddDefaultCharset UTF-8
     RewriteRule \.(env.*|sql|md|log|ini|git.*|ino|py|sh|bak)$ - [F,L]
 
     # Block direct access to internal project directories
-    RewriteRule ^(arduino|python|sql|exports)(/|$) - [F,L]
+    RewriteRule ^(arduino|python|sql|exports|tests|docs)(/|$) - [F,L]
 
     # Do not rewrite real existing files or directories
     RewriteCond %{REQUEST_FILENAME} -f [OR]

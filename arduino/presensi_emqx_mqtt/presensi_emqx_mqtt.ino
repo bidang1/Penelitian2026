@@ -100,7 +100,7 @@ Adafruit_PN532    nfc(PN532_SS);
 LiquidCrystal_I2C lcd(LCD_ADDR, LCD_COLS, LCD_ROWS);
 
 WiFiClientSecure  net;
-MQTTClient        mqtt(512); // Buffer 512 byte cukup untuk payload JSON respons server
+MQTTClient        mqtt(1024); // Buffer 1024 byte agar payload JSON respons panjang tidak terpotong
 
 // ============================================================
 // TOPIK MQTT (DIINISIALISASI DI SETUP AGAR POINTER LWT PERSISTEN)
@@ -727,7 +727,6 @@ void prosesTapKartu(String uid) {
   reqCounter++;
   pendingReqId    = reqCounter;
   pendingUid      = uid;
-  tapStartMs      = millis();
   waitingResponse = true;
 
   // Tahan layar standby sampai respons diterima atau timeout 5 detik
@@ -749,6 +748,7 @@ void prosesTapKartu(String uid) {
 
   Serial.println("[MQTT] Mengirim tap req_id=" + String(pendingReqId) + " -> " + payload);
 
+  tapStartMs = millis();
   if (!mqtt.publish(topicTap, payload, false, MQTT_QOS)) {
     waitingResponse = false;
     Serial.println("[MQTT] Gagal publish tap ke EMQX!");

@@ -45,6 +45,10 @@
     }
   }
 
+  function isLateValue(v) {
+    return v === true || v === 1 || v === '1' || v === 'true';
+  }
+
   function handleLiveMessage(data) {
     if (!data || typeof data !== 'object') return;
 
@@ -57,7 +61,7 @@
 
     const uid = data.uid || '-';
     const displayName = data.name || uid;
-    const isLate = data.telat === true || data.telat === 1 || data.telat === 'true';
+    const isLate = isLateValue(data.telat);
 
     if (data.status === 'unknown') {
       if (typeof window.loadUnknownCards === 'function') window.loadUnknownCards();

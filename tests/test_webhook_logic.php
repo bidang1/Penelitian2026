@@ -537,6 +537,105 @@ function test_fetch_mqtt_metrics_summary_aggregates_accurately(): void
     assertTrue(is_array($body) && ($body['success'] ?? null) === false, 'Unauthenticated GET to mqtt_metrics.php must fail');
 }
 
+function test_metrics_row_exists_before_response_publish_eliminating_rtt_race(): void
+{
+    $db = createTestDb();
+    $db->exec("INSERT INTO events (id, name, event_date, start_time, target_audience, is_active) VALUES (1, 'Rapat Pleno', '2026-12-09', '23:59:59', 'all', 1)");
+    $db->exec("INSERT INTO students (id, uid, name, nim, category, is_active) VALUES (40, 'FEEDBEEF', 'Budi Cepat', '2401040', 'BPH', 1)");
+
+    $rttUpdatedInsideCallback = false;
+    $publisher = function (string $topic, array|string $payload, int $qos = 1, bool $retain = false) use ($db, &$rttUpdatedInsideCallback): array {
+        if ($topic === MQTT_TOPIC_PREFIX . '/response/esp8266-1') {
+            $rttUpdatedInsideCallback = processMqttRtt($db, [
+                'device_id' => 'esp8266-1',
+                'req_id'    => 77,
+                'rtt_ms'    => 88,
+                'heap'      => 29800,
+            ]);
+        }
+        return ['ok' => true, 'http_code' => 200, 'publish_ms' => 16.25, 'payload_bytes' => 120, 'error' => null];
+    };
+
+    $res = processMqttTap($db, [
+        'device_id' => 'esp8266-1',
+        'uid'       => 'FEEDBEEF',
+        'req_id'    => 77,
+        'heap'      => 30100,
+        'rssi'      => -58,
+        'qos'       => 1,
+    ], 86, $publisher);
+
+    assertSame('registered', $res['status'], 'Tap must register normally');
+    assertSame(true, $rttUpdatedInsideCallback, 'RTT update inside response publisher callback must immediately succeed');
+
+    $metric = $db->query('SELECT esp_rtt_ms, emqx_publish_ms, esp_free_heap FROM mqtt_metrics WHERE req_id = 77 LIMIT 1')->fetch();
+    assertTrue(is_array($metric), 'Metric row must exist');
+    assertSame(88, (int)$metric['esp_rtt_ms'], 'esp_rtt_ms persisted during response callback must be preserved');
+    assertSame(16.25, (float)$metric['emqx_publish_ms'], 'emqx_publish_ms must be updated after response publish');
+    assertSame(29800, (int)$metric['esp_free_heap'], 'Updated heap from RTT callback must remain intact');
+}
+
+function test_route_webhook_ignores_non_allowlisted_topics_and_rejects_empty_uid(): void
+{
+    $db = createTestDb();
+    $db->exec("INSERT INTO events (id, name, event_date, start_time, target_audience, is_active) VALUES (1, 'Uji Allowlist', '2026-12-09', '23:59:59', 'all', 1)");
+
+    $publishCalls = 0;
+    $publisher = function (string $topic, array|string $payload, int $qos = 1, bool $retain = false) use (&$publishCalls): array {
+        $publishCalls++;
+        return ['ok' => true, 'http_code' => 200, 'publish_ms' => 5.0, 'payload_bytes' => 50, 'error' => null];
+    };
+
+    // 1. Non-allowlisted topics must be ignored without DB writes or publishes
+    foreach ([
+        MQTT_TOPIC_PREFIX . '/live',
+        MQTT_TOPIC_PREFIX . '/response/esp8266-1',
+        MQTT_TOPIC_PREFIX . '/config/session',
+        MQTT_TOPIC_PREFIX . '/device/esp8266-1/status',
+    ] as $ignoredTopic) {
+        $resIgnored = routeWebhookMessage($db, $ignoredTopic, ['uid' => 'BADLOOP', 'device_id' => 'esp8266-1'], 40, $publisher);
+        assertSame(true, $resIgnored['success'] ?? null, 'Ignored topic must return success=true');
+        assertSame(true, $resIgnored['ignored'] ?? null, 'Ignored topic must return ignored=true');
+        assertSame($ignoredTopic, $resIgnored['topic'] ?? null, 'Ignored response must echo topic');
+    }
+
+    assertSame(0, $publishCalls, 'Ignored topics must never publish');
+    assertSame(0, (int)$db->query('SELECT COUNT(*) FROM unknown_cards')->fetchColumn(), 'Ignored topics must not touch unknown_cards');
+    assertSame(0, (int)$db->query('SELECT COUNT(*) FROM mqtt_metrics')->fetchColumn(), 'Ignored topics must not touch mqtt_metrics');
+
+    // 2. Empty UID tap must return invalid without writing to unknown_cards/mqtt_metrics or publishing
+    $resEmpty = routeWebhookMessage($db, MQTT_TOPIC_PREFIX . '/tap', ['device_id' => 'esp8266-1', 'uid' => '   ', 'req_id' => 5], 30, $publisher);
+    assertSame(false, $resEmpty['success'] ?? null, 'Empty UID tap must return success=false');
+    assertSame('invalid', $resEmpty['status'] ?? null, 'Empty UID tap must return status=invalid');
+    assertSame('UID kosong', $resEmpty['message'] ?? null, 'Empty UID tap must return UID kosong message');
+    assertSame(0, $publishCalls, 'Empty UID tap must not publish');
+    assertSame(0, (int)$db->query('SELECT COUNT(*) FROM unknown_cards')->fetchColumn(), 'Empty UID tap must not insert into unknown_cards');
+    assertSame(0, (int)$db->query('SELECT COUNT(*) FROM mqtt_metrics')->fetchColumn(), 'Empty UID tap must not insert into mqtt_metrics');
+
+    // 3. Allowlisted tap and metrics/rtt topics still route normally
+    $resTap = routeWebhookMessage($db, MQTT_TOPIC_PREFIX . '/tap', ['device_id' => 'esp8266-1', 'uid' => 'ABCD1234', 'req_id' => 9], 55, $publisher);
+    assertSame('unknown', $resTap['status'] ?? null, 'Allowlisted tap topic must route to processMqttTap');
+    assertSame(2, $publishCalls, 'Allowlisted tap must publish response and live');
+
+    $resRtt = routeWebhookMessage($db, MQTT_TOPIC_PREFIX . '/metrics/rtt', ['device_id' => 'esp8266-1', 'req_id' => 9, 'rtt_ms' => 112], 42, $publisher);
+    assertSame('rtt', $resRtt['type'] ?? null, 'Allowlisted metrics/rtt topic must route to processMqttRtt');
+    assertSame(true, $resRtt['updated'] ?? null, 'Allowlisted metrics/rtt must update metric row');
+    assertSame(112, (int)$db->query('SELECT esp_rtt_ms FROM mqtt_metrics WHERE req_id = 9 LIMIT 1')->fetchColumn(), 'Routed RTT must persist esp_rtt_ms');
+}
+
+function test_sanitize_metrics_csv_cell_prevents_formula_injection(): void
+{
+    assertSame("'=CMD()", sanitizeMetricsCsvCell('=CMD()'), 'Leading = must be prefixed with single quote');
+    assertSame("'+1+1", sanitizeMetricsCsvCell('+1+1'), 'Leading + must be prefixed with single quote');
+    assertSame("'-2+3", sanitizeMetricsCsvCell('-2+3'), 'Leading - must be prefixed with single quote');
+    assertSame("'@SUM(A1)", sanitizeMetricsCsvCell('@SUM(A1)'), 'Leading @ must be prefixed with single quote');
+    assertSame("'\tmalicious", sanitizeMetricsCsvCell("\tmalicious"), 'Leading tab must be prefixed with single quote');
+    assertSame("'\rmalicious", sanitizeMetricsCsvCell("\rmalicious"), 'Leading CR must be prefixed with single quote');
+    assertSame('esp8266-1', sanitizeMetricsCsvCell('esp8266-1'), 'Normal text must remain unchanged');
+    assertSame('', sanitizeMetricsCsvCell(''), 'Empty string must stay empty');
+    assertSame('', sanitizeMetricsCsvCell(null), 'Null must become empty string');
+}
+
 $tests = [
     'test_webhook_secret_rejects_missing_or_wrong_secret',
     'test_envelope_parses_emqx_stringified_payload_and_raw_object_and_rejects_bad_json',
@@ -547,6 +646,9 @@ $tests = [
     'test_nonaktif_session_marks_tap_as_telat_1',
     'test_rtt_message_updates_existing_metric_row',
     'test_fetch_mqtt_metrics_summary_aggregates_accurately',
+    'test_metrics_row_exists_before_response_publish_eliminating_rtt_race',
+    'test_route_webhook_ignores_non_allowlisted_topics_and_rejects_empty_uid',
+    'test_sanitize_metrics_csv_cell_prevents_formula_injection',
 ];
 
 foreach ($tests as $testFn) {

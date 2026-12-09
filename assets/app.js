@@ -55,6 +55,10 @@ function getLocalDateString(d = new Date()) {
   return `${year}-${month}-${day}`;
 }
 
+function isLateValue(v) {
+  return v === true || v === 1 || v === '1' || v === 'true';
+}
+
 // State aplikasi
 const state = {
   currentPanel: 'dashboard',
@@ -131,7 +135,14 @@ async function onSessionChange(sessionId) {
     if (data.data) {
       updateActiveSessionDisplay(data.data);
     }
-    showToast(`Sesi presensi aktif diubah ke: ${(data.data && data.data.name) || sessionName}`, 'info');
+    if (data && data.mqtt_published === false) {
+      showToast(
+        `Tersimpan di DB, namun gagal sinkron ke EMQX: ${data.mqtt_error || 'periksa konfigurasi'}`,
+        'warning'
+      );
+    } else {
+      showToast(`Sesi presensi aktif diubah ke: ${(data.data && data.data.name) || sessionName}`, 'info');
+    }
     loadDashboard();
   } catch (e) {
     console.error('Failed to update active session:', e);
@@ -189,8 +200,15 @@ async function toggleSessionStatus() {
     }
     const updated = data.data || { ...(state.activeSession || {}), status: newStatus };
     updateActiveSessionDisplay(updated);
-    const label = updated.status === 'nonaktif' ? 'KUNCI (Mode Telat Aktif)' : 'BUKA (Mode Normal/Tepat Waktu)';
-    showToast(`Status sesi diubah: ${label}`, updated.status === 'nonaktif' ? 'warning' : 'success');
+    if (data && data.mqtt_published === false) {
+      showToast(
+        `Tersimpan di DB, namun gagal sinkron ke EMQX: ${data.mqtt_error || 'periksa konfigurasi'}`,
+        'warning'
+      );
+    } else {
+      const label = updated.status === 'nonaktif' ? 'KUNCI (Mode Telat Aktif)' : 'BUKA (Mode Normal/Tepat Waktu)';
+      showToast(`Status sesi diubah: ${label}`, updated.status === 'nonaktif' ? 'warning' : 'success');
+    }
   } catch (e) {
     console.error('Failed to toggle session status:', e);
     showToast(e.message || 'Gagal mengubah status sesi', 'danger');
@@ -212,7 +230,7 @@ async function toggleLogLateStatus(logId) {
     if (!res.ok || !data.success) {
       throw new Error(data.message || 'Gagal mengubah status kehadiran');
     }
-    const isLate = data.telat === 1 || data.telat === true;
+    const isLate = isLateValue(data.telat);
     showToast(
       `Status ${data.name || 'Mahasiswa'} diubah ke: ${isLate ? 'TELAT' : 'TEPAT WAKTU'}`,
       isLate ? 'warning' : 'success'
@@ -488,7 +506,14 @@ async function loadDashboard() {
 
   try {
     const res = await fetch(`${API.attendance}?date=${encodeURIComponent(today)}`, { cache: 'no-store' });
+    if (res.status === 401) {
+      window.location.href = 'login';
+      return;
+    }
     const data = await res.json();
+    if (!res.ok || !data || !data.success) {
+      throw new Error((data && data.message) || ('HTTP ' + res.status));
+    }
 
     state.totalHadir = data.total_hadir || 0;
     state.totalMhs   = data.total_mhs   || 0;
@@ -532,6 +557,8 @@ function updateDashboardUI() {
   if (state.attendance.length > 0) {
     const last = state.attendance[0]; // paling baru
     updateLiveFeed(last.name, last.waktu, false, last.telat);
+  } else {
+    updateLiveFeed(null);
   }
 
   // Unknown cards badge
@@ -563,7 +590,7 @@ function renderDashboardTable(records) {
   }
 
   tbody.innerHTML = records.map((r, i) => {
-    const isLate = r.telat === true || r.telat === 1 || r.telat === 'true';
+    const isLate = isLateValue(r.telat);
     const statusBadge = isLate
       ? `<button type="button" class="badge badge-warning font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Tepat Waktu">TELAT</button>`
       : `<button type="button" class="badge badge-success font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Telat">TEPAT WAKTU</button>`;
@@ -607,11 +634,12 @@ function updateLiveFeed(name, time, playSound = true, isLate = false) {
   if (!el) return;
   
   if (!name) {
+    lastRecordedTapKey = '';
     el.innerHTML = '<span class="text-muted">Menunggu tap kartu RFID...</span>';
     return;
   }
 
-  const isLateBool = isLate === true || isLate === 1 || isLate === 'true';
+  const isLateBool = isLateValue(isLate);
   const statusBadge = isLateBool
     ? `<span class="badge badge-warning font-mono font-bold" style="margin-left: 8px; border: 2px solid #000;">TELAT</span>`
     : `<span class="badge badge-success font-mono font-bold" style="margin-left: 8px; border: 2px solid #000;">TEPAT WAKTU</span>`;
@@ -635,7 +663,14 @@ function updateLiveFeed(name, time, playSound = true, isLate = false) {
 async function loadUnknownCards() {
   try {
     const res = await fetch(API.unknownCards, { cache: 'no-store' });
+    if (res.status === 401) {
+      window.location.href = 'login';
+      return;
+    }
     const data = await res.json();
+    if (!res.ok || !data || !data.success) {
+      throw new Error((data && data.message) || ('HTTP ' + res.status));
+    }
     state.unknownCards = data.data || [];
     const badge = document.getElementById('unknown-badge');
     if (badge) {
@@ -770,7 +805,14 @@ function filterStudentsByCategory(category) {
 async function loadStudents(searchQuery = '') {
   try {
     const res = await fetch(API.students, { cache: 'no-store' });
+    if (res.status === 401) {
+      window.location.href = 'login';
+      return;
+    }
     const data = await res.json();
+    if (!res.ok || !data || !data.success) {
+      throw new Error((data && data.message) || ('HTTP ' + res.status));
+    }
     state.students = data.data || [];
     renderStudentsTable(state.students, searchQuery);
   } catch (e) {
@@ -1005,7 +1047,14 @@ async function loadRekap() {
       ? `${API.attendance}?date=${encodeURIComponent(date)}&session_id=${encodeURIComponent(sessionFilter)}`
       : `${API.attendance}?date=${encodeURIComponent(date)}`;
     const res  = await fetch(url, { cache: 'no-store' });
+    if (res.status === 401) {
+      window.location.href = 'login';
+      return;
+    }
     const data = await res.json();
+    if (!res.ok || !data || !data.success) {
+      throw new Error((data && data.message) || ('HTTP ' + res.status));
+    }
     let records = data.data || [];
     if (categoryFilter) {
       records = records.filter(r => (r.category || 'Anggota') === categoryFilter);
@@ -1036,7 +1085,7 @@ function renderRekapTable(records, summary) {
     const pct = summary.total_mhs > 0 ? Math.round((summary.total_hadir / summary.total_mhs) * 100) : 0;
     if (elPersen) elPersen.textContent = pct + '%';
 
-    const lateCount = (records || []).filter(r => r.telat === true || r.telat === 1 || r.telat === 'true').length;
+    const lateCount = (records || []).filter(r => isLateValue(r.telat)).length;
     if (elTelat) elTelat.textContent = lateCount;
   }
 
@@ -1052,7 +1101,7 @@ function renderRekapTable(records, summary) {
   }
 
   tbody.innerHTML = records.map((r, i) => {
-    const isLate = r.telat === true || r.telat === 1 || r.telat === 'true';
+    const isLate = isLateValue(r.telat);
     const statusBadge = isLate
       ? `<button type="button" class="badge badge-warning font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Hadir Tepat Waktu">TELAT</button>`
       : `<button type="button" class="badge badge-success font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Telat">HADIR</button>`;
@@ -1330,7 +1379,7 @@ async function exportAttendanceToday(format = 'csv') {
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
       panitia.role || '-',
-      (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
+      isLateValue(r.telat) ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || today,
       formatTime24Hour(r.waktu)
@@ -1390,7 +1439,7 @@ async function exportAttendance(format = 'csv') {
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
       panitia.role || '-',
-      (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
+      isLateValue(r.telat) ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || date,
       formatTime24Hour(r.waktu)
@@ -1441,7 +1490,7 @@ async function exportAllAttendance(format = 'csv') {
       r.nim || '-',
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
-      (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
+      isLateValue(r.telat) ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || '-',
       formatTime24Hour(r.waktu)
@@ -2287,7 +2336,7 @@ function copyAlphaListToWhatsApp() {
   const activeEv  = state.activeEvent;
   const eventName = activeEv?.name || 'Kegiatan HIMA Umum';
   const sessName  = state.activeSession?.name || 'Sesi 1';
-  const dateStr   = state.selectedDate || getLocalDateString();
+  const dateStr   = getLocalDateString();
 
   let targetDesc = 'Seluruh Anggota';
   if (activeEv?.target_audience === 'committee_only') targetDesc = 'Khusus Panitia Proker';

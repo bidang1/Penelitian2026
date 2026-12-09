@@ -4,6 +4,21 @@
 require_once __DIR__ . '/../config.php';
 
 /**
+ * Prefix spreadsheet formula characters in exported CSV text cells.
+ */
+function sanitizeMetricsCsvCell($value): string
+{
+    if ($value === null || $value === '') {
+        return '';
+    }
+    $str = (string)$value;
+    if (isset($str[0]) && in_array($str[0], ['=', '+', '-', '@', "\t", "\r"], true)) {
+        return "'" . $str;
+    }
+    return $str;
+}
+
+/**
  * Fetch aggregated MQTT benchmark summary statistics and latest raw metric rows.
  */
 function fetchMqttMetricsSummary(PDO $db, int $limit = 50): array
@@ -96,9 +111,9 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
                     fputcsv($out, [
                         $r['id'],
                         $r['req_id'],
-                        $r['device_id'],
-                        $r['uid'],
-                        $r['tap_status'],
+                        sanitizeMetricsCsvCell($r['device_id'] ?? ''),
+                        sanitizeMetricsCsvCell($r['uid'] ?? ''),
+                        sanitizeMetricsCsvCell($r['tap_status'] ?? ''),
                         $r['qos'],
                         $r['payload_bytes'],
                         $r['server_process_ms'],
@@ -106,7 +121,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
                         $r['esp_rtt_ms'] ?? '',
                         $r['esp_free_heap'] ?? '',
                         $r['esp_rssi'] ?? '',
-                        $r['created_at'],
+                        sanitizeMetricsCsvCell($r['created_at'] ?? ''),
                     ], ',', '"', '');
                 }
                 fclose($out);
