@@ -1,7 +1,8 @@
 <?php
 // API rekap dan riwayat absensi mahasiswa
 
-require_once '../config.php';
+require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/mqtt_helper.php';
 setCorsHeaders();
 
 $db     = getDB();
@@ -196,11 +197,13 @@ if ($method === 'DELETE') {
         // Hapus 1 record absensi
         $stmt = $db->prepare("DELETE FROM attendance WHERE id = ?");
         $stmt->execute([$id]);
+        emqxPublish(MQTT_TOPIC_PREFIX . '/live', ['type' => 'refresh', 'source' => 'admin'], 0, false);
         sendJSON(['success' => true, 'message' => 'Data absensi berhasil dihapus']);
     } elseif (!empty($date)) {
         // Hapus semua absensi pada tanggal tertentu
         $stmt = $db->prepare("DELETE FROM attendance WHERE tap_date = ?");
         $stmt->execute([$date]);
+        emqxPublish(MQTT_TOPIC_PREFIX . '/live', ['type' => 'refresh', 'source' => 'admin'], 0, false);
         sendJSON(['success' => true, 'message' => "Semua absensi tanggal $date berhasil dihapus"]);
     } else {
         sendJSON(['success' => false, 'message' => 'ID atau tanggal tidak valid'], 400);
@@ -230,6 +233,7 @@ if ($method === 'PUT') {
 
             $stmtUpd = $db->prepare("UPDATE attendance SET telat = ? WHERE id = ?");
             $stmtUpd->execute([$newTelat, $id]);
+            emqxPublish(MQTT_TOPIC_PREFIX . '/live', ['type' => 'refresh', 'source' => 'admin'], 0, false);
 
             sendJSON([
                 'success' => true,

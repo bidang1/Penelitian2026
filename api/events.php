@@ -1,7 +1,49 @@
 <?php
 // API program kerja dan acara organisasi HIMA
 
-require_once '../config.php';
+require_once __DIR__ . '/../config.php';
+require_once __DIR__ . '/mqtt_helper.php';
+
+/**
+ * Publish the currently active event (or empty fallback) as a retained MQTT config message.
+ */
+function publishCurrentActiveEvent(PDO $db, ?callable $transport = null): void
+{
+    try {
+        $stmt = $db->query("
+            SELECT id, name, event_date,
+                   TIME_FORMAT(start_time, '%H:%i') AS start_time,
+                   TIME_FORMAT(end_time, '%H:%i') AS end_time,
+                   target_audience
+            FROM events
+            WHERE is_active = 1
+            LIMIT 1
+        ");
+        $row = $stmt ? $stmt->fetch(PDO::FETCH_ASSOC) : false;
+
+        if ($row) {
+            $payload = [
+                'id'              => (int)$row['id'],
+                'name'            => (string)($row['name'] ?? ''),
+                'event_date'      => $row['event_date'] ?? null,
+                'start_time'      => $row['start_time'] ?? null,
+                'end_time'        => $row['end_time'] ?? null,
+                'target_audience' => (string)($row['target_audience'] ?? 'all'),
+            ];
+        } else {
+            $payload = [
+                'id'              => 0,
+                'name'            => '',
+                'target_audience' => 'all',
+            ];
+        }
+
+        emqxPublish(MQTT_TOPIC_PREFIX . '/config/event', $payload, 1, true, $transport);
+    } catch (\Throwable $e) {
+        // Never break event mutations if retained sync fails
+    }
+}
+
 setCorsHeaders();
 
 $db     = getDB();
@@ -125,6 +167,7 @@ if ($method === 'POST') {
 
         $newId = (int)$db->lastInsertId();
         $db->commit();
+        publishCurrentActiveEvent($db);
 
         sendJSON([
             'success' => true,
@@ -158,6 +201,7 @@ if ($method === 'PUT') {
             $stmt = $db->prepare("UPDATE events SET is_active = 1 WHERE id = ?");
             $stmt->execute([$id]);
             $db->commit();
+            publishCurrentActiveEvent($db);
             sendJSON(['success' => true, 'message' => 'Acara berhasil diaktifkan untuk presensi']);
         } catch (\Throwable $e) {
             if ($db->inTransaction()) $db->rollBack();
@@ -169,6 +213,7 @@ if ($method === 'PUT') {
     if ($action === 'set_inactive') {
         $stmt = $db->prepare("UPDATE events SET is_active = 0 WHERE id = ?");
         $stmt->execute([$id]);
+        publishCurrentActiveEvent($db);
 
         sendJSON(['success' => true, 'message' => 'Acara berhasil dinonaktifkan']);
     }
@@ -208,6 +253,8 @@ if ($method === 'PUT') {
         }
     }
 
+    publishCurrentActiveEvent($db);
+
     sendJSON(['success' => true, 'message' => 'Data acara berhasil diperbarui']);
 }
 
@@ -241,6 +288,7 @@ if ($method === 'DELETE') {
 
     $stmt = $db->prepare("DELETE FROM events WHERE id = ?");
     $stmt->execute([$id]);
+    publishCurrentActiveEvent($db);
 
     sendJSON(['success' => true, 'message' => 'Acara berhasil dihapus']);
 }
