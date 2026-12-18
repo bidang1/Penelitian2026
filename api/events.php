@@ -125,6 +125,9 @@ if ($method === 'POST') {
 
         $newId = (int)$db->lastInsertId();
         $db->commit();
+        if ($isActive) {
+            bumpConfigVersion($db);
+        }
 
         sendJSON([
             'success' => true,
@@ -158,6 +161,7 @@ if ($method === 'PUT') {
             $stmt = $db->prepare("UPDATE events SET is_active = 1 WHERE id = ?");
             $stmt->execute([$id]);
             $db->commit();
+            bumpConfigVersion($db);
             sendJSON(['success' => true, 'message' => 'Acara berhasil diaktifkan untuk presensi']);
         } catch (\Throwable $e) {
             if ($db->inTransaction()) $db->rollBack();
@@ -169,6 +173,7 @@ if ($method === 'PUT') {
     if ($action === 'set_inactive') {
         $stmt = $db->prepare("UPDATE events SET is_active = 0 WHERE id = ?");
         $stmt->execute([$id]);
+        bumpConfigVersion($db);
 
         sendJSON(['success' => true, 'message' => 'Acara berhasil dinonaktifkan']);
     }
@@ -208,6 +213,7 @@ if ($method === 'PUT') {
         }
     }
 
+    bumpConfigVersion($db);
     sendJSON(['success' => true, 'message' => 'Data acara berhasil diperbarui']);
 }
 
@@ -241,6 +247,7 @@ if ($method === 'DELETE') {
 
     $stmt = $db->prepare("DELETE FROM events WHERE id = ?");
     $stmt->execute([$id]);
+    bumpConfigVersion($db);
 
     sendJSON(['success' => true, 'message' => 'Acara berhasil dihapus']);
 }

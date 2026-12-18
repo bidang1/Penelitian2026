@@ -22,8 +22,8 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
   <meta charset="UTF-8">
   <base href="<?= htmlspecialchars($baseUrl) ?>">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Sistem Presensi HIMATIF - RFID / ESP8266</title>
-  <meta name="description" content="Dashboard Presensi Mahasiswa Berbasis RFID dan IoT ESP8266 HIMATIF UMS">
+  <title>Sistem Presensi HIMATIF - ESP32 NFC / MQTT EMQX</title>
+  <meta name="description" content="Dashboard Presensi Mahasiswa Berbasis NFC PN532, ESP32, dan MQTT EMQX HIMATIF UMS">
   <link rel="icon" type="image/x-icon" href="assets/Image/favicon.ico?v=2">
   <link rel="icon" type="image/png" sizes="32x32" href="assets/Image/favicon-32x32.png?v=2">
   <link rel="icon" type="image/png" sizes="16x16" href="assets/Image/favicon-16x16.png?v=2">
@@ -49,7 +49,7 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
           <h1 class="sidebar-brand-title">Sistem Presensi</h1>
         </div>
       </div>
-      <div class="version">ESP8266 + RFID • Proker HIMA</div>
+      <div class="version">ESP32 + PN532 • MQTT EMQX</div>
     </div>
 
     <nav class="sidebar-nav">
@@ -158,12 +158,13 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
 
       <!-- Live Feed -->
       <div class="live-feed">
-        <div class="live-feed-header">
+        <div class="live-feed-header" style="display: flex; align-items: center; gap: 10px; width: 100%;">
           <div class="live-dot"></div>
-          <span>Status • Live Feed</span>
+          <span>Status • Live Feed (EMQX MQTT)</span>
+          <span class="badge badge-secondary font-mono text-xs" id="mqtt-conn-badge" style="margin-left: auto;">MENGHUBUNGKAN...</span>
         </div>
         <div class="latest-tap" id="latest-tap">
-          <span class="text-muted">Menunggu tap kartu RFID...</span>
+          <span class="text-muted">Menunggu tap kartu NFC...</span>
         </div>
       </div>
 
@@ -204,6 +205,85 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
         </div>
         <div class="attendance-bar">
           <div class="attendance-bar-fill" id="bar-fill" style="width: 0%"></div>
+        </div>
+      </div>
+
+      <!-- Evaluasi Performa Sistem B (MQTT via EMQX Public Broker - Standar AGENTS.md) -->
+      <div class="card" id="mqtt-metrics-card" style="margin-bottom: 20px;">
+        <div class="card-header" style="flex-wrap: wrap; gap: 10px;">
+          <div>
+            <div class="card-title">Evaluasi Performa Sistem B — MQTT via EMQX Public Broker</div>
+            <div class="text-xs font-mono text-muted mt-1" id="mqtt-broker-info">broker.emqx.io • Metrik 5 Timestamp (t0–t4) &amp; Dataset 15 Kolom</div>
+          </div>
+          <div class="flex gap-2 items-center" style="flex-wrap: wrap;">
+            <div style="display: inline-flex; align-items: center; gap: 4px; background: #fff; border: 2px solid #000; padding: 2px 6px;">
+              <span class="font-mono text-xs font-bold">TEST ID:</span>
+              <input type="text" id="mqtt-active-test-id" value="EXP-MQTT-01" style="border: none; width: 120px; font-family: var(--font-mono); font-size: 11px; font-weight: 700; padding: 2px 4px;" title="Label batch pengujian (kolom test_id)">
+              <button type="button" class="btn btn-secondary btn-xs" onclick="updateActiveTestId()">Set</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="loadMqttMetrics()">Refresh Metrik</button>
+            <button type="button" class="btn btn-primary btn-sm" onclick="exportMqttDatasetCsv()">Export CSV (15 Kolom)</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="resetMqttMetrics()">Reset Log Uji</button>
+          </div>
+        </div>
+
+        <div style="padding: 16px;">
+          <div class="stats-grid" style="grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); margin-bottom: 14px;">
+            <div class="stat-card stat-card-primary" style="margin-bottom: 0;">
+              <div class="stat-info">
+                <div class="stat-label">End-to-End Latency (t4 - t0)</div>
+                <div class="stat-value font-mono" id="metric-e2e-mean">- ms</div>
+                <div class="text-xs font-mono text-muted mt-1" id="metric-e2e-detail">Med: - | P95: - | SD: - | t3-t0: -</div>
+              </div>
+            </div>
+            <div class="stat-card stat-card-success" style="margin-bottom: 0;">
+              <div class="stat-info">
+                <div class="stat-label">Transmission Success Rate</div>
+                <div class="stat-value font-mono" id="metric-success-rate">0%</div>
+                <div class="text-xs font-mono text-muted mt-1" id="metric-success-detail">0 / 0 transaksi berhasil</div>
+              </div>
+            </div>
+            <div class="stat-card stat-card-warning" style="margin-bottom: 0;">
+              <div class="stat-info">
+                <div class="stat-label">Data Consistency</div>
+                <div class="stat-value font-mono" id="metric-consistency-rate">0%</div>
+                <div class="text-xs font-mono text-muted mt-1" id="metric-consistency-detail">Dup MQTT: 0 | Dup DB: 0</div>
+              </div>
+            </div>
+            <div class="stat-card" style="margin-bottom: 0; background: #f8fafc;">
+              <div class="stat-info">
+                <div class="stat-label">Network Overhead / Transaksi</div>
+                <div class="stat-value font-mono" id="metric-net-avg">0 B</div>
+                <div class="text-xs font-mono text-muted mt-1" id="metric-net-detail">Payload: 0 B | Total: 0 B | Heap: -</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="table-wrapper" style="max-height: 220px; overflow-y: auto; border: 2px solid #000;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Transaction ID</th>
+                  <th>UID</th>
+                  <th>Status</th>
+                  <th>t3 - t0 (DB)</th>
+                  <th>t4 - t0 (E2E)</th>
+                  <th>DB Cnt</th>
+                  <th>Dup MQTT</th>
+                  <th>Payload / Wire</th>
+                </tr>
+              </thead>
+              <tbody id="mqtt-recent-tbody">
+                <tr>
+                  <td colspan="8">
+                    <div class="empty-state" style="padding: 14px;">
+                      <div class="empty-text">BELUM ADA SAMPEL EKSPERIMEN MQTT</div>
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -870,7 +950,8 @@ $baseUrl = ($baseDir === '' ? '' : $baseDir) . '/';
 <div class="toast-container" id="toast-container"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" defer></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js" defer></script>
 <script src="assets/app.js?v=<?= @filemtime(__DIR__ . '/assets/app.js') ?: time() ?>" defer></script>
-<script type="module" src="assets/firebase-service.js?v=<?= @filemtime(__DIR__ . '/assets/firebase-service.js') ?: time() ?>"></script>
+<script src="assets/mqtt-service.js?v=<?= @filemtime(__DIR__ . '/assets/mqtt-service.js') ?: time() ?>" defer></script>
 </body>
 </html>

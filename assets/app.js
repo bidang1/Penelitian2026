@@ -1,4 +1,4 @@
-// app.js: Frontend controller untuk sistem presensi RFID HIMA (Dual-sync Firebase dan MySQL)
+// app.js: Frontend controller untuk sistem presensi NFC HIMA (EMQX MQTT WSS + MySQL Single Source of Truth)
 
 // Global Fetch Interceptor untuk Otomatisasi X-CSRF-Token pada Mutasi Lokal (Same-Origin)
 const _originalFetch = window.fetch;
@@ -61,10 +61,11 @@ const state = {
   selectedDate: getLocalDateString(),
   students: [],
   attendance: [],
+  rekapAttendance: [],
   unknownCards: [],
   events: [],
   activeEvent: null,
-  activeSession: { id: 'sesi_1', name: 'Sesi 1 (Datang / Pagi)' },
+  activeSession: { id: 'sesi_1', name: 'Sesi 1 (Datang / Pagi)', status: 'aktif' },
   categoryFilter: '', // '' = semua, 'BPI', 'BPH', 'Anggota'
   currentCommitteeEvent: null, // { id, name }
   totalHadir: 0,
@@ -100,15 +101,25 @@ function getSessionBadgeClass(sessionId) {
 
 async function onSessionChange(sessionId) {
   const sessionName = SESSION_CONFIG[sessionId] || sessionId;
-  state.activeSession = { id: sessionId, name: sessionName };
+  const currentStatus = (state.activeSession && state.activeSession.status) || 'aktif';
+  state.activeSession = { id: sessionId, name: sessionName, status: currentStatus };
 
-  // Sinkronisasi ke Firebase Cloud agar pembaca RFID (ESP8266) langsung sinkron
-  if (typeof window.setActiveSessionInFirebase === 'function') {
-    try {
-      await window.setActiveSessionInFirebase({ id: sessionId, name: sessionName });
-    } catch (e) {
-      console.warn('Firebase session sync notice:', e);
+  try {
+    const res = await fetch(API.session, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: sessionId, name: sessionName, status: currentStatus }),
+    });
+    const data = await res.json();
+    if (data && data.success && data.data) {
+      state.activeSession = data.data;
+      updateActiveSessionDisplay(data.data);
+      if (typeof window.publishMqttRetainedConfig === 'function') {
+        window.publishMqttRetainedConfig('config/session', data.data);
+      }
     }
+  } catch (e) {
+    console.warn('Session update notice:', e);
   }
 
   showToast(`Sesi presensi aktif diubah ke: ${sessionName}`, 'info');
@@ -147,23 +158,46 @@ async function toggleSessionStatus() {
   const currentStatus = (state.activeSession && state.activeSession.status) || 'aktif';
   const newStatus = currentStatus === 'nonaktif' ? 'aktif' : 'nonaktif';
 
-  if (typeof window.setSessionStatusInFirebase === 'function') {
-    try {
-      await window.setSessionStatusInFirebase(newStatus);
-      if (state.activeSession) {
-        state.activeSession.status = newStatus;
-        updateActiveSessionDisplay(state.activeSession);
-      }
-      const label = newStatus === 'nonaktif' ? 'KUNCI (Mode Telat Aktif)' : 'BUKA (Mode Normal/Tepat Waktu)';
-      showToast(`Status sesi diubah: ${label}`, newStatus === 'nonaktif' ? 'warning' : 'success');
-    } catch (e) {
-      console.error('Failed to toggle session status:', e);
-      showToast('Gagal mengubah status sesi', 'danger');
+  try {
+    const res = await fetch(API.session, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: state.activeSession?.id || 'sesi_1',
+        name: state.activeSession?.name || SESSION_CONFIG.sesi_1,
+        status: newStatus,
+      }),
+    });
+    const data = await res.json();
+    if (!res.ok || !data.success) {
+      throw new Error(data?.message || 'Gagal memperbarui status sesi');
     }
+    state.activeSession = data.data;
+    updateActiveSessionDisplay(data.data);
+    if (typeof window.publishMqttRetainedConfig === 'function') {
+      window.publishMqttRetainedConfig('config/session', data.data);
+    }
+    const label = newStatus === 'nonaktif' ? 'KUNCI (Mode Telat Aktif)' : 'BUKA (Mode Normal/Tepat Waktu)';
+    showToast(`Status sesi diubah: ${label}`, newStatus === 'nonaktif' ? 'warning' : 'success');
+  } catch (e) {
+    console.error('Failed to toggle session status:', e);
+    showToast('Gagal mengubah status sesi', 'danger');
   }
 }
 
-// API Endpoint lokal
+async function loadActiveSession() {
+  try {
+    const res = await fetch(API.session);
+    const data = await res.json();
+    if (data && data.success && data.data) {
+      updateActiveSessionDisplay(data.data);
+    }
+  } catch (e) {
+    console.warn('Load active session notice:', e);
+  }
+}
+
+// API Endpoint lokal (MySQL Single Source of Truth)
 const API = {
   attendance:      'api/attendance.php',
   students:        'api/students.php',
@@ -172,6 +206,8 @@ const API = {
   eventCommittees: 'api/event_committees.php',
   admin:           'api/admin.php',
   export:          'api/export.php',
+  session:         'api/session.php',
+  mqttMetrics:     'api/mqtt_metrics.php',
 };
 
 // Navigation and panel switching
@@ -331,39 +367,12 @@ function updateClock() {
   }
 }
 
-// Dashboard logic and data loading
+// Dashboard logic and data loading (MySQL Single Source of Truth)
 async function loadDashboard() {
   const today = state.selectedDate || getLocalDateString();
 
-  // 1. Prioritaskan data dari Firebase Cloud
-  if (window.isFirebaseConnected && window.cloudUsers) {
-    const cloudUserKeys = Object.keys(window.cloudUsers || {});
-    state.totalMhs = cloudUserKeys.length;
-    
-    // Sesuaikan total mahasiswa dengan total panitia jika ada acara aktif
-    const activeEvId = state.activeEvent?.id || window.cloudActiveEvent?.id;
-    if (activeEvId && window.cloudEventCommittees && window.cloudEventCommittees[activeEvId]) {
-      const commCount = Object.keys(window.cloudEventCommittees[activeEvId]).length;
-      if (commCount > 0) {
-        state.totalMhs = commCount;
-      }
-    }
-    
-    // Ambil log kehadiran HARI INI dari cloudLogs (hanya panitia)
-    const allLogs = window.cloudLogs || [];
-    const logsToday = allLogs.filter(l => l.date === today);
-    const uniqueUids = new Set(logsToday.map(l => l.uid));
-    
-    state.totalHadir = uniqueUids.size;
-    state.attendance = logsToday;
-
-    updateDashboardUI();
-    return;
-  }
-
-  // 2. Fallback API lokal MySQL
   try {
-    const res = await fetch(`${API.attendance}?date=${today}`);
+    const res = await fetch(`${API.attendance}?date=${encodeURIComponent(today)}`);
     const data = await res.json();
 
     state.totalHadir = data.total_hadir || 0;
@@ -411,7 +420,7 @@ function updateDashboardUI() {
   }
 
   // Unknown cards badge
-  const unknownList = window.cloudUnknownCards || state.unknownCards || [];
+  const unknownList = state.unknownCards || [];
   const badge = document.getElementById('unknown-badge');
   if (badge) {
     if (unknownList.length > 0) {
@@ -445,16 +454,11 @@ function renderDashboardTable(records) {
       : `<button type="button" class="badge badge-success font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Telat">TEPAT WAKTU</button>`;
 
     // Deteksi Kategori & Kepanitiaan
-    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || (window.cloudUsers && window.cloudUsers[r.uid]) || {};
+    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || {};
     const cat = r.category || studentInfo.category || 'Anggota';
     const div = r.division || studentInfo.division || '';
     const pos = r.position || studentInfo.position || '';
-
-    const activeEvId = state.activeEvent?.id;
-    let commInfo = null;
-    if (activeEvId && window.cloudEventCommittees && window.cloudEventCommittees[activeEvId]) {
-      commInfo = window.cloudEventCommittees[activeEvId][r.uid];
-    }
+    const commInfo = null;
 
     return `
       <tr>
@@ -514,14 +518,6 @@ function updateLiveFeed(name, time, playSound = true, isLate = false) {
 
 // Panel tambah mahasiswa dan kartu belum terdaftar
 async function loadUnknownCards() {
-  // 1. Jika ada data cloud
-  if (window.isFirebaseConnected && window.cloudUnknownCards) {
-    state.unknownCards = window.cloudUnknownCards;
-    renderUnknownCards(state.unknownCards);
-    return;
-  }
-
-  // 2. Fallback API lokal MySQL
   try {
     const res = await fetch(API.unknownCards);
     const data = await res.json();
@@ -606,12 +602,6 @@ async function submitRegister() {
   if (!uid)  { showToast('UID kartu tidak boleh kosong', 'warning'); return; }
   if (!name) { showToast('Nama mahasiswa wajib diisi', 'warning'); return; }
 
-  // 1. Simpan ke Firebase Cloud
-  if (typeof window.registerUserToFirebase === 'function') {
-    await window.registerUserToFirebase(uid, name, nim, category, division, position);
-  }
-
-  // 2. Simpan ke MySQL jika aktif
   try {
     const res = await fetch(API.students, {
       method: 'POST',
@@ -623,10 +613,8 @@ async function submitRegister() {
       throw new Error(data.message || 'Gagal menyimpan data ke database');
     }
   } catch (e) {
-    if (!window.isFirebaseConnected) {
-      showToast(e.message || 'Gagal mendaftarkan mahasiswa', 'danger');
-      return;
-    }
+    showToast(e.message || 'Gagal mendaftarkan mahasiswa', 'danger');
+    return;
   }
 
   showToast(`Mahasiswa "${name}" (${category}) berhasil didaftarkan!`, 'success');
@@ -656,13 +644,6 @@ function filterStudentsByCategory(category) {
 
 // Panel data mahasiswa
 async function loadStudents(searchQuery = '') {
-  // 1. Jika ada data di Firebase Cloud
-  if (window.isFirebaseConnected && window.cloudUsers) {
-    renderCloudStudents(searchQuery);
-    return;
-  }
-
-  // 2. Fallback API lokal MySQL
   try {
     const res = await fetch(API.students);
     const data = await res.json();
@@ -671,23 +652,6 @@ async function loadStudents(searchQuery = '') {
   } catch (e) {
     console.error('Students load error:', e);
   }
-}
-
-function renderCloudStudents(searchQuery = '') {
-  const users = window.cloudUsers || {};
-  const list = Object.keys(users).map(uid => ({
-    id: '',
-    uid: uid,
-    name: users[uid].name || '-',
-    nim: users[uid].nim || '-',
-    category: users[uid].category || 'Anggota',
-    division: users[uid].division || '',
-    position: users[uid].position || '',
-    created_at: users[uid].registered_at ? new Date(users[uid].registered_at).toISOString() : '-'
-  }));
-
-  state.students = list;
-  renderStudentsTable(list, searchQuery);
 }
 
 function renderStudentsTable(students, searchQuery = '') {
@@ -745,11 +709,7 @@ function renderStudentsTable(students, searchQuery = '') {
   }
 
   tbody.innerHTML = displayList.map((s, i) => {
-    let hadirCount = s.total_hadir;
-    if (hadirCount === undefined && window.cloudLogs) {
-      hadirCount = window.cloudLogs.filter(l => l.uid === s.uid).length;
-    }
-    hadirCount = hadirCount || 0;
+    const hadirCount = Number(s.total_hadir) || 0;
 
     const cat = s.category || 'Anggota';
     const catBadgeClass = getCategoryBadgeClass(cat);
@@ -860,12 +820,6 @@ async function submitEdit() {
 
   if (!name) { showToast('Nama mahasiswa tidak boleh kosong', 'warning'); return; }
 
-  // 1. Update ke Firebase Cloud
-  if (typeof window.registerUserToFirebase === 'function') {
-    await window.registerUserToFirebase(uid, name, nim, category, division, position);
-  }
-
-  // 2. Update ke MySQL jika aktif
   try {
     const res = await fetch(API.students, {
       method: 'PUT',
@@ -877,10 +831,8 @@ async function submitEdit() {
       throw new Error(data.message || 'Gagal memperbarui database');
     }
   } catch (e) {
-    if (!window.isFirebaseConnected) {
-      showToast(e.message || 'Gagal memperbarui data', 'danger');
-      return;
-    }
+    showToast(e.message || 'Gagal memperbarui data', 'danger');
+    return;
   }
 
   showToast('Data mahasiswa berhasil diperbarui', 'success');
@@ -892,12 +844,6 @@ async function submitEdit() {
 async function deleteStudent(uid, name, id = null) {
   if (!confirm(`Yakin hapus data mahasiswa "${name}"?\nData kartu akan dihapus dari sistem.`)) return;
 
-  // 1. Hapus dari Firebase Cloud
-  if (typeof window.deleteUserFromFirebase === 'function') {
-    await window.deleteUserFromFirebase(uid);
-  }
-
-  // 2. Hapus dari MySQL jika aktif
   try {
     const rawId = String(id || '');
     const numId = /^\d+$/.test(rawId) ? parseInt(rawId, 10) : 0;
@@ -911,10 +857,8 @@ async function deleteStudent(uid, name, id = null) {
       throw new Error(data.message || 'Gagal menghapus data dari database');
     }
   } catch (e) {
-    if (!window.isFirebaseConnected) {
-      showToast(e.message || 'Gagal menghapus data', 'danger');
-      return;
-    }
+    showToast(e.message || 'Gagal menghapus data', 'danger');
+    return;
   }
 
   showToast(`Mahasiswa "${name}" berhasil dihapus`, 'success');
@@ -922,7 +866,7 @@ async function deleteStudent(uid, name, id = null) {
   loadDashboard();
 }
 
-// Rekap absensi
+// Rekap absensi (terisolasi di state.rekapAttendance agar tidak menimpa state.attendance Dashboard)
 async function loadRekap() {
   const dateInput = document.getElementById('rekap-date');
   if (dateInput && !dateInput.value) {
@@ -930,31 +874,23 @@ async function loadRekap() {
   }
   const date = dateInput ? dateInput.value : state.selectedDate;
   const sessionFilter = document.getElementById('rekap-session-filter')?.value || '';
+  const categoryFilter = document.getElementById('rekap-category-filter')?.value || '';
 
-  // 1. Jika ada data presensi di Firebase Cloud
-  if (window.isFirebaseConnected && window.cloudLogs) {
-    let filteredLogs = (window.cloudLogs || []).filter(l => l.date === date);
-    if (sessionFilter) {
-      filteredLogs = filteredLogs.filter(l => (l.session_id || 'sesi_1') === sessionFilter);
-    }
-    state.attendance = filteredLogs;
-    const summary = {
-      total_hadir: new Set(filteredLogs.map(l => l.uid)).size,
-      total_mhs: Object.keys(window.cloudUsers || {}).length
-    };
-    renderRekapTable(filteredLogs, summary);
-    return;
-  }
-
-  // 2. Fallback ke MySQL
   try {
     const url = sessionFilter
       ? `${API.attendance}?date=${encodeURIComponent(date)}&session_id=${encodeURIComponent(sessionFilter)}`
       : `${API.attendance}?date=${encodeURIComponent(date)}`;
     const res  = await fetch(url);
     const data = await res.json();
-    state.attendance = data.data || [];
-    renderRekapTable(state.attendance, data);
+    let records = data.data || [];
+    if (categoryFilter) {
+      records = records.filter(r => (r.category || 'Anggota') === categoryFilter);
+    }
+    state.rekapAttendance = records;
+    renderRekapTable(records, {
+      total_hadir: new Set(records.map(r => r.uid)).size,
+      total_mhs: data.total_mhs || 0,
+    });
   } catch (e) {
     console.error(e);
   }
@@ -998,17 +934,11 @@ function renderRekapTable(records, summary) {
       : `<button type="button" class="badge badge-success font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Telat">HADIR</button>`;
 
     // Deteksi Kategori & Kepanitiaan
-    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || (window.cloudUsers && window.cloudUsers[r.uid]) || {};
+    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || {};
     const cat = r.category || studentInfo.category || 'Anggota';
     const pos = r.position || studentInfo.position || '';
     const div = r.division || studentInfo.division || '';
-
-    // Cek status kepanitiaan acara aktif
-    const activeEvId = state.activeEvent?.id;
-    let commInfo = null;
-    if (activeEvId && window.cloudEventCommittees && window.cloudEventCommittees[activeEvId]) {
-      commInfo = window.cloudEventCommittees[activeEvId][r.uid];
-    }
+    const commInfo = null;
 
     return `
       <tr>
@@ -1036,14 +966,12 @@ async function clearRekapByDate() {
     return;
   }
 
-  if (!confirm(`Hapus seluruh log rekap presensi pada tanggal ${date} (Lokal & Cloud)?`)) {
+  if (!confirm(`Hapus seluruh log rekap presensi pada tanggal ${date}?`)) {
     return;
   }
 
   let mysqlSuccess = false;
-  let cloudDeleted = 0;
 
-  // 1. Hapus dari database MySQL lokal via API
   try {
     const res = await fetch(API.attendance, {
       method: 'DELETE',
@@ -1058,16 +986,7 @@ async function clearRekapByDate() {
     console.warn('MySQL clear attendance notice:', e);
   }
 
-  // 2. Hapus dari database Firebase Cloud (jika terhubung)
-  if (typeof window.clearRekapFromFirebase === 'function' && window.isFirebaseConnected) {
-    try {
-      cloudDeleted = await window.clearRekapFromFirebase(date);
-    } catch (e) {
-      console.warn('Firebase clear attendance notice:', e);
-    }
-  }
-
-  if (mysqlSuccess || cloudDeleted > 0) {
+  if (mysqlSuccess) {
     showToast(`Rekap kehadiran tanggal ${date} berhasil dibersihkan`, 'success');
     loadRekap();
     loadDashboard();
@@ -1260,7 +1179,7 @@ function downloadExcel(filename, title, period, headers, rows) {
 // 1. Export Data Hari Ini (Dashboard)
 function exportAttendanceToday(format = 'csv') {
   const today = state.selectedDate || getLocalDateString();
-  const allLogs = (window.cloudLogs && window.cloudLogs.length > 0) ? window.cloudLogs : (state.attendance || []);
+  const allLogs = state.attendance || [];
   const logsToday = allLogs.filter(l => (l.date || l.tap_date) === today);
 
   if (logsToday.length === 0) {
@@ -1268,20 +1187,16 @@ function exportAttendanceToday(format = 'csv') {
     return;
   }
 
-  const activeEvId = state.activeEvent?.id;
-  const commMap = (activeEvId && window.cloudEventCommittees && window.cloudEventCommittees[activeEvId]) || {};
-
   const headers = ['No', 'Nama Mahasiswa', 'NIM', 'Kategori Struktur', 'Bidang', 'Jabatan Panitia', 'Status Kehadiran', 'Sesi Presensi', 'Tanggal', 'Jam Tap'];
   const rows = logsToday.map((r, i) => {
-    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || (window.cloudUsers && window.cloudUsers[r.uid]) || {};
-    const panitia = commMap[r.uid] || {};
+    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || {};
     return [
       i + 1,
       r.name,
       r.nim || '-',
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
-      panitia.role || '-',
+      '-',
       (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || today,
@@ -1301,7 +1216,7 @@ function exportAttendanceToday(format = 'csv') {
 function exportAttendance(format = 'csv') {
   const date = document.getElementById('rekap-date')?.value || state.selectedDate || getLocalDateString();
   const sessionFilter = document.getElementById('rekap-session-filter')?.value || '';
-  const allLogs = (window.cloudLogs && window.cloudLogs.length > 0) ? window.cloudLogs : (state.attendance || []);
+  const allLogs = state.rekapAttendance || [];
   let logsFiltered = allLogs.filter(l => (l.date || l.tap_date) === date);
   if (sessionFilter) {
     logsFiltered = logsFiltered.filter(l => (l.session_id || 'sesi_1') === sessionFilter);
@@ -1312,20 +1227,16 @@ function exportAttendance(format = 'csv') {
     return;
   }
 
-  const activeEvId = state.activeEvent?.id;
-  const commMap = (activeEvId && window.cloudEventCommittees && window.cloudEventCommittees[activeEvId]) || {};
-
   const headers = ['No', 'Nama Mahasiswa', 'NIM', 'Kategori Struktur', 'Bidang', 'Jabatan Panitia', 'Status Kehadiran', 'Sesi Presensi', 'Tanggal', 'Jam Tap'];
   const rows = logsFiltered.map((r, i) => {
-    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || (window.cloudUsers && window.cloudUsers[r.uid]) || {};
-    const panitia = commMap[r.uid] || {};
+    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || {};
     return [
       i + 1,
       r.name,
       r.nim || '-',
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
-      panitia.role || '-',
+      '-',
       (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || date,
@@ -1344,18 +1255,15 @@ function exportAttendance(format = 'csv') {
 
 // 3. Export Semua Riwayat Absensi
 async function exportAllAttendance(format = 'csv') {
-  let allLogs = (window.cloudLogs && window.cloudLogs.length > 0) ? window.cloudLogs : [];
-
-  if (allLogs.length === 0) {
-    try {
-      const res = await fetch(`${API.attendance}?all=1`);
-      const data = await res.json();
-      if (data && data.success && Array.isArray(data.data)) {
-        allLogs = data.data;
-      }
-    } catch (e) {
-      console.warn('Gagal memuat seluruh riwayat presensi dari MySQL:', e);
+  let allLogs = [];
+  try {
+    const res = await fetch(`${API.attendance}?all=1`);
+    const data = await res.json();
+    if (data && data.success && Array.isArray(data.data)) {
+      allLogs = data.data;
     }
+  } catch (e) {
+    console.warn('Gagal memuat seluruh riwayat presensi dari MySQL:', e);
   }
 
   if (allLogs.length === 0) {
@@ -1365,7 +1273,7 @@ async function exportAllAttendance(format = 'csv') {
 
   const headers = ['No', 'Nama Mahasiswa', 'NIM', 'Kategori Struktur', 'Bidang', 'Status Kehadiran', 'Sesi Presensi', 'Tanggal', 'Jam Tap'];
   const rows = allLogs.map((r, i) => {
-    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || (window.cloudUsers && window.cloudUsers[r.uid]) || {};
+    const studentInfo = (state.students || []).find(s => s.uid === r.uid) || {};
     return [
       i + 1,
       r.name,
@@ -1452,13 +1360,16 @@ function showToast(msg, type = 'info') {
   }, 4000);
 }
 
-// Polling fallback lokal jika offline
+// Polling fallback lokal jika koneksi MQTT WSS sedang terputus
 function startPolling() {
   if (state.pollInterval) clearInterval(state.pollInterval);
   state.pollInterval = setInterval(() => {
-    if (!window.isFirebaseConnected) {
-      if (state.currentPanel === 'dashboard') loadDashboard();
-      if (state.currentPanel === 'tambah')    loadUnknownCards();
+    if (!window.isMqttConnected) {
+      if (state.currentPanel === 'dashboard') {
+        loadDashboard();
+        loadMqttMetrics();
+      }
+      if (state.currentPanel === 'tambah') loadUnknownCards();
     }
   }, 5000);
 }
@@ -1493,19 +1404,17 @@ function formatDate(str) {
        + ` ${h}:${m}`;
 }
 
-// Monitoring status perangkat ESP8266
+// Monitoring status perangkat ESP32 (MQTT LWT + fallback HTTP heartbeat)
 async function checkEspStatus() {
   const dot  = document.getElementById('esp-dot');
   const text = document.getElementById('esp-status-text');
   if (!dot || !text) return;
 
-  // Jika terhubung ke Firebase Realtime Database Cloud,
-  // status dikelola secara realtime oleh listener /devices/esp8266 di firebase-service.js
-  if (window.isFirebaseConnected) {
+  // Saat MQTT WSS aktif, status ESP32 dikelola secara realtime oleh retained LWT topic
+  if (window.isMqttConnected) {
     return;
   }
 
-  // Cek fallback ke API lokal jika tidak ada Firebase
   try {
     const res = await fetch('api/esp_status.php', {
       cache: 'no-store',
@@ -1514,7 +1423,7 @@ async function checkEspStatus() {
     const data = await res.json();
     if (data.online) {
       dot.className  = 'esp-dot online';
-      text.textContent = 'ONLINE (LOCAL)';
+      text.textContent = 'ONLINE (FALLBACK)';
     } else {
       dot.className  = 'esp-dot offline';
       text.textContent = 'OFFLINE';
@@ -1697,30 +1606,7 @@ function updateActiveEventDisplay(eventData) {
 }
 
 function calculateEventTotalHadir(ev) {
-  let total = Number(ev.total_hadir) || 0;
-  if (window.isFirebaseConnected && Array.isArray(window.cloudLogs)) {
-    const evDate = (ev.event_date || '').substring(0, 10);
-    const evNameClean = (ev.name || '').trim().toLowerCase();
-
-    const matchedLogs = window.cloudLogs.filter(l => {
-      const logEventName = (l.event_name || '').trim().toLowerCase();
-      // 1. Cocokkan jika nama acara sama
-      if (logEventName && evNameClean && logEventName === evNameClean) {
-        return true;
-      }
-      // 2. Jika tanggal log sama dengan tanggal acara
-      if (evDate && l.date === evDate) {
-        if (!logEventName || logEventName === 'kegiatan hima umum' || logEventName === evNameClean) {
-          return true;
-        }
-      }
-      return false;
-    });
-
-    const uniqueUids = new Set(matchedLogs.map(l => l.uid));
-    total = Math.max(total, uniqueUids.size);
-  }
-  return total;
+  return Number(ev.total_hadir) || 0;
 }
 
 function renderEventsTable(events) {
@@ -1755,10 +1641,7 @@ function renderEventsTable(events) {
     }
 
     // Hitung Panitia
-    let panitiaCount = Number(ev.total_panitia) || 0;
-    if (window.cloudEventCommittees && window.cloudEventCommittees[ev.id]) {
-      panitiaCount = Math.max(panitiaCount, Object.keys(window.cloudEventCommittees[ev.id]).length);
-    }
+    const panitiaCount = Number(ev.total_panitia) || 0;
 
     return `
     <tr class="${isActive ? 'row-active-event' : ''}">
@@ -1852,13 +1735,12 @@ async function submitCreateEvent() {
       showToast('Program kerja berhasil dibuat!', 'success');
       closeCreateEventModal();
 
-      // Jika diset aktif, sinkronkan ke Firebase Realtime Database
-      if (is_active && typeof window.setActiveEventInFirebase === 'function') {
-        window.setActiveEventInFirebase({
+      // Jika diset aktif, publish retained config ke EMQX Public Broker
+      if (is_active && typeof window.publishMqttRetainedConfig === 'function') {
+        window.publishMqttRetainedConfig('config/event', {
           id: data.id,
           name,
           event_date,
-          date: event_date,
           start_time,
           end_time,
           target_audience,
@@ -1889,20 +1771,19 @@ async function toggleEventActive(id, activate) {
       showToast(activate ? 'Acara presensi berhasil diaktifkan!' : 'Acara presensi berhasil dinonaktifkan.', 'success');
       
       const targetEv = (state.events || []).find(e => e.id == id);
-      if (typeof window.setActiveEventInFirebase === 'function') {
+      if (typeof window.publishMqttRetainedConfig === 'function') {
         if (activate && targetEv) {
-          window.setActiveEventInFirebase({
+          window.publishMqttRetainedConfig('config/event', {
             id: targetEv.id,
             name: targetEv.name,
             event_date: targetEv.event_date,
-            date: targetEv.event_date,
             start_time: targetEv.start_time,
             end_time: targetEv.end_time,
             target_audience: targetEv.target_audience || 'all',
             is_active: 1
           });
         } else {
-          window.setActiveEventInFirebase(null);
+          window.publishMqttRetainedConfig('config/event', { id: 0, name: 'Presensi Umum' });
         }
       }
 
@@ -1937,8 +1818,8 @@ async function deleteEvent(id) {
       showToast(`Program kerja "${name}" berhasil dihapus`, 'success');
 
       if (state.activeEvent && state.activeEvent.id == id) {
-        if (typeof window.setActiveEventInFirebase === 'function') {
-          window.setActiveEventInFirebase(null);
+        if (typeof window.publishMqttRetainedConfig === 'function') {
+          window.publishMqttRetainedConfig('config/event', { id: 0, name: 'Presensi Umum' });
         }
       }
 
@@ -2004,22 +1885,6 @@ async function loadCommittees(eventId) {
     tbody.innerHTML = `<tr><td colspan="6"><div class="empty-state"><div class="empty-text">Memuat susunan panitia...</div></div></td></tr>`;
   }
 
-  // 1. Cek data di Firebase Realtime Database
-  let cloudList = null;
-  if (window.cloudEventCommittees && window.cloudEventCommittees[eventId]) {
-    const raw = window.cloudEventCommittees[eventId];
-    cloudList = Object.keys(raw).map((uid) => ({
-      id: raw[uid].id || 0,
-      uid,
-      name: raw[uid].name || '-',
-      nim: raw[uid].nim || '-',
-      role: raw[uid].role || 'Panitia',
-      committee_division: raw[uid].division || '',
-      category: raw[uid].category || 'Anggota'
-    }));
-  }
-
-  // 2. Fetch dari MySQL API lokal
   try {
     const res = await fetch(`${API.eventCommittees}?event_id=${eventId}`);
     if (res.ok) {
@@ -2033,9 +1898,7 @@ async function loadCommittees(eventId) {
     console.warn('MySQL committee fetch notice:', e);
   }
 
-  if (cloudList) {
-    renderCommitteesTable(cloudList, eventId);
-  } else if (tbody) {
+  if (tbody) {
     tbody.innerHTML = `<tr><td colspan="6"><div class="empty-state"><div class="empty-text">Belum ada panitia yang ditambahkan</div></div></td></tr>`;
     if (countBadge) countBadge.textContent = '0 PANITIA';
   }
@@ -2106,18 +1969,6 @@ async function submitAddCommittee() {
   const rawStudentId = selectedOpt.getAttribute('data-id') || '';
   const studentId    = /^\d+$/.test(rawStudentId) ? parseInt(rawStudentId, 10) : 0;
 
-  // 1. Simpan ke Firebase Realtime Database
-  if (typeof window.saveCommitteeToFirebase === 'function') {
-    await window.saveCommitteeToFirebase(eventId, uid, {
-      name,
-      nim,
-      role,
-      division,
-      category
-    });
-  }
-
-  // 2. Simpan ke MySQL
   try {
     const res = await fetch(API.eventCommittees, {
       method: 'POST',
@@ -2135,10 +1986,8 @@ async function submitAddCommittee() {
       throw new Error(data.message || 'Gagal menyimpan ke database');
     }
   } catch (e) {
-    if (!window.isFirebaseConnected) {
-      showToast(e.message || 'Gagal menetapkan panitia', 'danger');
-      return;
-    }
+    showToast(e.message || 'Gagal menetapkan panitia', 'danger');
+    return;
   }
 
   showToast(`${name} berhasil ditetapkan sebagai ${role}!`, 'success');
@@ -2150,12 +1999,6 @@ async function submitAddCommittee() {
 async function deleteCommittee(id, eventId, uid, name) {
   if (!confirm(`Hapus ${name} dari kepanitiaan acara ini?`)) return;
 
-  // 1. Hapus dari Firebase
-  if (typeof window.deleteCommitteeFromFirebase === 'function') {
-    await window.deleteCommitteeFromFirebase(eventId, uid);
-  }
-
-  // 2. Hapus dari MySQL
   try {
     const res = await fetch(`${API.eventCommittees}?id=${id}&event_id=${eventId}&uid=${encodeURIComponent(uid)}`, {
       method: 'DELETE'
@@ -2165,10 +2008,8 @@ async function deleteCommittee(id, eventId, uid, name) {
       throw new Error(data.message || 'Gagal menghapus dari database');
     }
   } catch (e) {
-    if (!window.isFirebaseConnected) {
-      showToast(e.message || 'Gagal menghapus panitia', 'danger');
-      return;
-    }
+    showToast(e.message || 'Gagal menghapus panitia', 'danger');
+    return;
   }
 
   showToast(`${name} berhasil dihapus dari kepanitiaan`, 'success');
@@ -2201,26 +2042,14 @@ async function openAlphaModal() {
     titleDate.textContent = `Tanggal: ${todayStr} • ${activeEv?.name || 'Kegiatan Umum'} [${targetDesc}] • ${sessName}`;
   }
 
-  // Jika state.students belum dimuat, muat dari Cloud atau MySQL
+  // Jika state.students belum dimuat, muat dari MySQL
   if (!state.students || state.students.length === 0) {
-    if (window.cloudUsers && Object.keys(window.cloudUsers).length > 0) {
-      state.students = Object.keys(window.cloudUsers).map(uid => ({
-        id: uid,
-        uid: uid,
-        name: window.cloudUsers[uid].name || '-',
-        nim: window.cloudUsers[uid].nim || '-',
-        category: window.cloudUsers[uid].category || 'Anggota',
-        division: window.cloudUsers[uid].division || '',
-        position: window.cloudUsers[uid].position || ''
-      }));
-    } else {
-      try {
-        const res = await fetch(API.students);
-        const data = await res.json();
-        state.students = data.data || [];
-      } catch (e) {
-        console.warn('Students fetch notice for alpha:', e);
-      }
+    try {
+      const res = await fetch(API.students);
+      const data = await res.json();
+      state.students = data.data || [];
+    } catch (e) {
+      console.warn('Students fetch notice for alpha:', e);
     }
   }
 
@@ -2229,19 +2058,17 @@ async function openAlphaModal() {
   // Tentukan Target Pool berdasarkan Target Audience dari Acara Aktif
   let targetPool = allStudents.filter(s => s.is_active === undefined || s.is_active == 1);
 
-  const isCommitteeRestricted = !activeEv || activeEv.target_audience === 'committee_only' || activeEv.target_audience === undefined;
+  const isCommitteeRestricted = activeEv && activeEv.target_audience === 'committee_only';
 
   if (isCommitteeRestricted) {
-    // Hanya panitia acara ini (atau panitia terdaftar)
     let commUids = new Set();
-    if (activeEv && window.cloudEventCommittees && window.cloudEventCommittees[activeEv.id]) {
-      Object.keys(window.cloudEventCommittees[activeEv.id]).forEach(u => commUids.add(u));
-    }
-    if (commUids.size === 0 && window.cloudEventCommittees) {
-      for (const evKey in window.cloudEventCommittees) {
-        Object.keys(window.cloudEventCommittees[evKey] || {}).forEach(u => commUids.add(u));
+    try {
+      const resComm = await fetch(`${API.eventCommittees}?event_id=${activeEv.id}`);
+      const commData = await resComm.json();
+      if (commData && commData.success && Array.isArray(commData.data)) {
+        commData.data.forEach(c => { if (c.uid) commUids.add(c.uid); });
       }
-    }
+    } catch (e) {}
     if (commUids.size > 0) {
       targetPool = targetPool.filter(s => commUids.has(s.uid));
     }
@@ -2508,10 +2335,9 @@ async function submitBatchImport() {
   }
 
   let mysqlOk = false;
-  let firebaseOk = false;
   let errorMsg = '';
 
-  // 1. Simpan massal ke MySQL via batch API
+  // Simpan massal ke MySQL via batch API
   try {
     const res = await fetch(API.students, {
       method: 'POST',
@@ -2529,34 +2355,169 @@ async function submitBatchImport() {
     errorMsg = e.message;
   }
 
-  // 2. Sinkronkan ke Firebase Realtime Database
-  if (window.isFirebaseConnected) {
-    try {
-      if (typeof window.batchRegisterUsersToFirebase === 'function') {
-        await window.batchRegisterUsersToFirebase(importedRowsCache);
-        firebaseOk = true;
-      } else if (typeof window.registerUserToFirebase === 'function') {
-        for (const item of importedRowsCache) {
-          try {
-            await window.registerUserToFirebase(item.uid, item.name, item.nim, item.category, item.division, item.position);
-          } catch (e) {}
-        }
-        firebaseOk = true;
-      }
-    } catch (e) {
-      console.warn('Firebase batch import notice:', e);
-    }
-  }
-
-  if (mysqlOk || firebaseOk) {
+  if (mysqlOk) {
     showToast(`Berhasil mengimport ${importedRowsCache.length} mahasiswa!`, 'success');
   } else {
     showToast(errorMsg || 'Gagal mengimport data', 'danger');
   }
 
+  if (btnSubmit) {
+    btnSubmit.disabled = false;
+    btnSubmit.textContent = 'Mulai Import';
+  }
+
   closeImportModal();
   loadStudents();
   loadDashboard();
+}
+
+// ==============================================================
+// Evaluasi Metrik Penelitian Sistem B (MQTT EMQX - AGENTS.md)
+// ==============================================================
+async function loadMqttMetrics() {
+  try {
+    const res = await fetch(API.mqttMetrics, { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data || !data.success) return;
+
+    const s = data.summary || {};
+    const e2e = s.e2e_latency_ms || {};
+    const dbLat = s.db_latency_ms || {};
+    const net = s.network_overhead || {};
+    const heap = s.esp_free_heap_bytes || {};
+
+    const testIdInput = document.getElementById('mqtt-active-test-id');
+    if (testIdInput && data.active_test_id && document.activeElement !== testIdInput) {
+      testIdInput.value = data.active_test_id;
+    }
+
+    const elE2eMean = document.getElementById('metric-e2e-mean');
+    const elE2eDetail = document.getElementById('metric-e2e-detail');
+    if (elE2eMean) {
+      elE2eMean.textContent = e2e.mean !== null && e2e.mean !== undefined ? `${e2e.mean} ms` : '- ms';
+    }
+    if (elE2eDetail) {
+      const med = e2e.median !== null && e2e.median !== undefined ? `${e2e.median}` : '-';
+      const p95 = e2e.p95 !== null && e2e.p95 !== undefined ? `${e2e.p95}` : '-';
+      const sd  = e2e.stddev !== null && e2e.stddev !== undefined ? `${e2e.stddev}` : '-';
+      const dbM = dbLat.mean !== null && dbLat.mean !== undefined ? `${dbLat.mean} ms` : '-';
+      elE2eDetail.textContent = `Med: ${med} | P95: ${p95} | SD: ${sd} | t3-t0: ${dbM}`;
+    }
+
+    const elSuccRate = document.getElementById('metric-success-rate');
+    const elSuccDet  = document.getElementById('metric-success-detail');
+    if (elSuccRate) elSuccRate.textContent = `${s.transmission_success_rate_pct ?? 0}%`;
+    if (elSuccDet) elSuccDet.textContent = `${s.success_count ?? 0} / ${s.total_samples ?? 0} transaksi berhasil`;
+
+    const elConsRate = document.getElementById('metric-consistency-rate');
+    const elConsDet  = document.getElementById('metric-consistency-detail');
+    if (elConsRate) elConsRate.textContent = `${s.data_consistency_pct ?? 0}%`;
+    if (elConsDet) {
+      elConsDet.textContent = `Dup MQTT: ${s.mqtt_duplicate_messages ?? 0} | Dup DB: ${s.db_duplicate_records ?? 0}`;
+    }
+
+    const elNetAvg = document.getElementById('metric-net-avg');
+    const elNetDet = document.getElementById('metric-net-detail');
+    if (elNetAvg) elNetAvg.textContent = `${net.avg_network_bytes ?? 0} B`;
+    if (elNetDet) {
+      const heapStr = heap.mean ? `${Math.round(heap.mean / 1024)} KB` : '-';
+      elNetDet.textContent = `Payload: ${net.avg_payload_bytes ?? 0} B | Total: ${net.total_network_bytes ?? 0} B | Heap: ${heapStr}`;
+    }
+
+    renderMqttRecentTable(data.recent || []);
+  } catch (e) {
+    console.warn('Load MQTT metrics notice:', e);
+  }
+}
+
+function renderMqttRecentTable(rows) {
+  const tbody = document.getElementById('mqtt-recent-tbody');
+  if (!tbody) return;
+
+  if (!rows || rows.length === 0) {
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="8">
+          <div class="empty-state" style="padding: 14px;">
+            <div class="empty-text">BELUM ADA SAMPEL EKSPERIMEN MQTT</div>
+          </div>
+        </td>
+      </tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows.map((r) => {
+    const t0 = r.timestamp_tap !== null ? Number(r.timestamp_tap) : null;
+    const t3 = r.timestamp_database_commit !== null ? Number(r.timestamp_database_commit) : null;
+    const t4 = r.timestamp_dashboard_visible !== null ? Number(r.timestamp_dashboard_visible) : null;
+    const dbMs = (t0 !== null && t3 !== null) ? `${t3 - t0} ms` : '-';
+    const e2eMs = (t0 !== null && t4 !== null) ? `${t4 - t0} ms` : '-';
+    const dupBadge = Number(r.duplicate_flag) === 1
+      ? `<span class="badge badge-warning font-mono text-xs">YA (${r.retransmit_count || 1}x)</span>`
+      : `<span class="badge badge-secondary font-mono text-xs">0</span>`;
+    const statusCls = r.transaction_status === 'registered'
+      ? 'badge-success'
+      : (r.transaction_status === 'error' || r.transaction_status === 'not_allowed' ? 'badge-danger' : 'badge-warning');
+
+    return `
+      <tr>
+        <td class="font-mono text-xs">${escapeHtml(r.transaction_id)}</td>
+        <td class="font-mono text-xs">${escapeHtml(r.card_uid)}</td>
+        <td><span class="badge ${statusCls} font-mono text-xs">${escapeHtml(r.transaction_status)}</span></td>
+        <td class="font-mono text-xs">${dbMs}</td>
+        <td class="font-mono text-xs font-bold">${e2eMs}</td>
+        <td class="font-mono text-xs">${Number(r.database_record_count)}</td>
+        <td>${dupBadge}</td>
+        <td class="font-mono text-xs">${Number(r.payload_bytes)} / ${Number(r.network_bytes)} B</td>
+      </tr>`;
+  }).join('');
+}
+
+async function updateActiveTestId() {
+  const input = document.getElementById('mqtt-active-test-id');
+  const testId = (input?.value || '').trim();
+  if (!testId) {
+    showToast('Test ID tidak boleh kosong', 'warning');
+    return;
+  }
+  try {
+    const res = await fetch(API.mqttMetrics, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'set_test_id', test_id: testId }),
+    });
+    const data = await res.json();
+    if (data && data.success) {
+      if (input) input.value = data.active_test_id;
+      showToast(data.message || `Test ID aktif: ${data.active_test_id}`, 'success');
+      loadMqttMetrics();
+    } else {
+      showToast(data?.message || 'Gagal mengatur Test ID', 'danger');
+    }
+  } catch (e) {
+    showToast('Gagal menyimpan Test ID', 'danger');
+  }
+}
+
+function exportMqttDatasetCsv() {
+  window.location.href = `${API.mqttMetrics}?format=csv`;
+}
+
+async function resetMqttMetrics() {
+  if (!confirm('Reset seluruh log metrik eksperimen MQTT? Data presensi utama tidak dihapus.')) return;
+  try {
+    const res = await fetch(API.mqttMetrics, { method: 'DELETE' });
+    const data = await res.json();
+    if (data && data.success) {
+      showToast(data.message || 'Log metrik berhasil direset', 'success');
+      loadMqttMetrics();
+    } else {
+      showToast(data?.message || 'Gagal mereset log metrik', 'danger');
+    }
+  } catch (e) {
+    showToast('Terjadi kesalahan saat mereset log metrik', 'danger');
+  }
 }
 
 // Administrator password management
@@ -2641,8 +2602,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const rekapDate = document.getElementById('rekap-date');
   if (rekapDate) rekapDate.value = state.selectedDate;
 
-  // Load acara aktif & initial panel
+  // Load acara aktif, sesi aktif, metrik MQTT, & initial panel
   loadEvents();
+  loadActiveSession();
+  loadMqttMetrics();
   const initialPanel = document.body.dataset.initialPanel || 'dashboard';
   showPanel(initialPanel, false);
 
@@ -2708,7 +2671,11 @@ document.addEventListener('DOMContentLoaded', () => {
   window.renderUnknownCards = renderUnknownCards;
   window.renderDashboardTable = renderDashboardTable;
   window.renderStudentsTable = renderStudentsTable;
-  window.renderCloudStudents = renderCloudStudents;
+  window.loadMqttMetrics = loadMqttMetrics;
+  window.updateActiveTestId = updateActiveTestId;
+  window.exportMqttDatasetCsv = exportMqttDatasetCsv;
+  window.resetMqttMetrics = resetMqttMetrics;
+  window.loadActiveSession = loadActiveSession;
   window.filterStudentsByCategory = filterStudentsByCategory;
   window.getCategoryBadgeClass = getCategoryBadgeClass;
   window.openRegisterModal = openRegisterModal;
