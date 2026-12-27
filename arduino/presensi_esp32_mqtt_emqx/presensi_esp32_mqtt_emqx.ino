@@ -229,10 +229,12 @@ String uidToHex(const uint8_t* uid, uint8_t uidLength) {
 
 String generateTransactionId(int64_t epochMs) {
   txSequence++;
-  char seqBuf[8];
+  char seqBuf[12];
   snprintf(seqBuf, sizeof(seqBuf), "%04lu", (unsigned long)txSequence);
   if (epochMs > 0) {
-    return String("TX-") + DEVICE_ID + "-" + String((unsigned long long)epochMs) + "-" + seqBuf;
+    char tsBuf[24];
+    snprintf(tsBuf, sizeof(tsBuf), "%lld", (long long)epochMs);
+    return String("TX-") + DEVICE_ID + "-" + tsBuf + "-" + seqBuf;
   }
   return String("TX-") + DEVICE_ID + "-M" + String(millis()) + "-" + seqBuf;
 }
@@ -265,12 +267,14 @@ void publishDeviceOnline() {
   mqtt.publish(topicStatus, out, true, MQTT_QOS); // retained = true
 }
 
-void publishTelemetry(const String& txId, unsigned long rttMs, int responseWireBytes) {
+void publishTelemetry(const String& txId, long rttMs, int responseWireBytes) {
   if (!mqtt.connected()) return;
   JsonDocument doc;
   doc["transaction_id"]         = txId;
   doc["device_id"]              = DEVICE_ID;
-  doc["esp_rtt_ms"]             = rttMs;
+  if (rttMs >= 0) {
+    doc["esp_rtt_ms"]           = rttMs;
+  }
   doc["esp_free_heap"]          = (uint32_t)ESP.getFreeHeap();
   doc["esp_rssi"]               = WiFi.RSSI();
   doc["response_network_bytes"] = responseWireBytes;
@@ -323,10 +327,12 @@ void onMqttMessage(String& topic, String& payload) {
     String name     = doc["name"]           | "";
     int    telat    = doc["telat"]          | 0;
     float  srvMs    = doc["server_process_ms"] | 0.0f;
+    bool   isReplay = doc["idempotent_replay"] | false;
 
-    unsigned long rttMs = 0;
-    if (waitingResponse && (txId == pendingTxId || pendingTxId.length() == 0)) {
-      rttMs = millis() - pendingTapMs;
+    long rttMs = -1;
+    bool matchedPending = waitingResponse && (txId == pendingTxId || pendingTxId.length() == 0);
+    if (matchedPending) {
+      rttMs = (long)(millis() - pendingTapMs);
       waitingResponse = false;
       pendingTxId = "";
     }
@@ -334,6 +340,21 @@ void onMqttMessage(String& topic, String& payload) {
     int respWireBytes = estimateMqttWireBytes(topic, payload.length(), MQTT_QOS);
     uint32_t freeHeap = ESP.getFreeHeap();
     int32_t  rssi     = WiFi.RSSI();
+
+    // Kirim telemetri perangkat ke backend sebelum buzzer blocking agar timestamp tetap akurat
+    if (txId.length() > 0) {
+      publishTelemetry(txId, rttMs, respWireBytes);
+    }
+
+    // Cetak baris CSV terstruktur untuk cross-check log serial peneliti
+    Serial.printf("[BENCH] %s,%s,%s,%d,%ld,%.2f,%u,%ld\n",
+                  txId.c_str(), uid.c_str(), status.c_str(), MQTT_QOS,
+                  rttMs, srvMs, freeHeap, (long)rssi);
+
+    // Abaikan bunyi/tampilan ulang jika respons merupakan replay idempoten yang sudah ditangani
+    if (isReplay && !matchedPending) {
+      return;
+    }
 
     // Tampilkan hasil di LCD & bunyikan buzzer sesuai status
     if (status == "registered") {
@@ -351,16 +372,6 @@ void onMqttMessage(String& topic, String& payload) {
     } else {
       showLcd("GAGAL / ERROR", "Coba tap ulang", 2500);
       beep(3, 80, 60);
-    }
-
-    // Cetak baris CSV terstruktur untuk cross-check log serial peneliti
-    Serial.printf("[BENCH] %s,%s,%s,%d,%lu,%.2f,%u,%ld\n",
-                  txId.c_str(), uid.c_str(), status.c_str(), MQTT_QOS,
-                  rttMs, srvMs, freeHeap, (long)rssi);
-
-    // Kirim telemetri perangkat ke backend (tidak dihitung sebagai akhir transaksi T_E2E)
-    if (txId.length() > 0) {
-      publishTelemetry(txId, rttMs, respWireBytes);
     }
   }
 }
@@ -461,6 +472,7 @@ void setup() {
 
   // WiFiManager Captive Portal
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
   WiFiManager wm;
   if (resetWifi) {
     Serial.println("[WIFI] Reset kredensial Wi-Fi tersimpan...");
@@ -560,8 +572,8 @@ void loop() {
     beep(3, 100, 80);
   }
 
-  // 4. Kembalikan LCD ke tampilan standby setelah durasi pesan selesai
-  if (!lcdIsStandby && lcdResetAtMs > 0 && nowMs >= lcdResetAtMs) {
+  // 4. Kembalikan LCD ke tampilan standby setelah durasi pesan selesai (rollover-safe)
+  if (!lcdIsStandby && lcdResetAtMs > 0 && (long)(nowMs - lcdResetAtMs) >= 0) {
     showStandbyScreen();
   }
 
@@ -590,10 +602,9 @@ void loop() {
       }
 
       String txId = generateTransactionId(t0Ms);
-      beep(1, 40, 0); // feedback singkat tanda kartu terbaca
-      showLcd("Memproses...", uidHex, 0);
 
-      // Siapkan payload JSON sesuai spesifikasi AGENTS.md §2
+      // Siapkan payload JSON sesuai spesifikasi AGENTS.md §2 SEBELUM feedback buzzer/LCD
+      // agar delay buzzer (~40ms) dan I2C LCD tidak menambah latensi buatan pada t1/t4
       int64_t t1Ms = getEpochMs();
       JsonDocument doc;
       doc["transaction_id"]               = txId;
@@ -616,6 +627,8 @@ void loop() {
         pendingUid      = uidHex;
         pendingTapMs    = tapStartMillis;
         waitingResponse = true;
+        showLcd("Memproses...", uidHex, 0);
+        beep(1, 40, 0); // feedback singkat tanda kartu terbaca & terkirim
         Serial.printf("[PUB] tx=%s uid=%s bytes=%u qos=%d t0=%lld t1=%lld\n",
                       txId.c_str(), uidHex.c_str(), (unsigned int)payloadStr.length(),
                       MQTT_QOS, (long long)t0Ms, (long long)t1Ms);

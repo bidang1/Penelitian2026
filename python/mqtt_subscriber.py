@@ -136,42 +136,60 @@ class MqttPresensiBridge:
         self.topic_cfg_session = f"{self.topic_prefix}/config/session"
         self.topic_cfg_event = f"{self.topic_prefix}/config/event"
 
-        self.http = requests.Session()
-        self.http.headers.update({"Content-Type": "application/json", "User-Agent": "HIMATIF-MQTT-Bridge/2.0"})
+        self._http_local = threading.local()
+        self._base_headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "User-Agent": "HIMATIF-MQTT-Bridge/2.0",
+        }
         if self.bridge_secret:
-            self.http.headers["X-Bridge-Secret"] = self.bridge_secret
+            self._base_headers["X-Bridge-Secret"] = self.bridge_secret
         if self.device_api_key:
-            self.http.headers["X-API-Key"] = self.device_api_key
+            self._base_headers["X-API-Key"] = self.device_api_key
 
         self._stop_event = threading.Event()
+        self._config_sync_lock = threading.Lock()
         self._last_config_version: Optional[str] = None
+        self._last_sync_error: Optional[str] = None
         self._connected = threading.Event()
 
         client_id = f"himatif_bridge_{os.getpid()}_{int(time.time()) % 10000}"
+        self.client = self._build_mqtt_client(client_id)
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+
+    def _build_mqtt_client(self, client_id: str) -> mqtt.Client:
         if hasattr(mqtt, "CallbackAPIVersion"):
-            self.client = mqtt.Client(
+            client = mqtt.Client(
                 callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
                 client_id=client_id,
                 clean_session=self.clean_session,
                 protocol=mqtt.MQTTv311,
             )
         else:
-            self.client = mqtt.Client(
+            client = mqtt.Client(
                 client_id=client_id,
                 clean_session=self.clean_session,
                 protocol=mqtt.MQTTv311,
             )
 
         if self.username:
-            self.client.username_pw_set(self.username, self.password)
+            client.username_pw_set(self.username, self.password)
 
         if self.use_tls:
-            self.client.tls_set(tls_version=ssl.PROTOCOL_TLS_CLIENT)
+            client.tls_set(tls_version=ssl.PROTOCOL_TLS_CLIENT)
 
-        self.client.on_connect = self._on_connect
-        self.client.on_disconnect = self._on_disconnect
-        self.client.on_message = self._on_message
-        self.client.reconnect_delay_set(min_delay=1, max_delay=30)
+        return client
+
+    def _get_http(self) -> requests.Session:
+        """Session HTTP per-thread karena requests.Session tidak thread-safe."""
+        sess = getattr(self._http_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(self._base_headers)
+            self._http_local.session = sess
+        return sess
 
     def _on_connect(self, client: mqtt.Client, userdata: Any, flags: Any, reason_code: Any, properties: Any = None) -> None:
         rc = getattr(reason_code, "value", reason_code)
@@ -242,7 +260,7 @@ class MqttPresensiBridge:
     def _post_ingest(self, action: str, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         url = f"{self.backend_url}/api/mqtt_ingest.php"
         try:
-            resp = self.http.post(url, json={"action": action, "payload": payload}, timeout=10)
+            resp = self._get_http().post(url, json={"action": action, "payload": payload}, timeout=10)
             if resp.status_code >= 400:
                 logger.error("Backend ingest HTTP %s (%s): %s", resp.status_code, action, resp.text[:300])
                 return None
@@ -383,14 +401,21 @@ class MqttPresensiBridge:
         """
         if not self._connected.is_set():
             return
+        if not self._config_sync_lock.acquire(blocking=False):
+            return
         url = f"{self.backend_url}/api/mqtt_sync_state.php"
         try:
-            resp = self.http.get(url, timeout=8)
+            resp = self._get_http().get(url, timeout=8)
             if resp.status_code != 200:
+                err_key = f"http_{resp.status_code}"
+                if self._last_sync_error != err_key:
+                    self._last_sync_error = err_key
+                    logger.warning("Config sync HTTP %s dari %s: %s", resp.status_code, url, resp.text[:200])
                 return
             data = resp.json()
             if not data.get("success"):
                 return
+            self._last_sync_error = None
             ver = str(data.get("config_version", "0"))
             if ver == self._last_config_version:
                 return
@@ -419,7 +444,12 @@ class MqttPresensiBridge:
                 ev.get("name") if isinstance(ev, dict) else "-",
             )
         except Exception as exc:
-            logger.debug("Config sync notice: %s", exc)
+            err_msg = str(exc)
+            if self._last_sync_error != err_msg:
+                self._last_sync_error = err_msg
+                logger.warning("Config sync gagal menghubungi %s: %s", url, exc)
+        finally:
+            self._config_sync_lock.release()
 
     def _config_poller_loop(self) -> None:
         if self.config_poll_interval <= 0:
@@ -448,12 +478,34 @@ class MqttPresensiBridge:
         self._stop_event.set()
 
     def simulate_tap(self, uid: str, device_id: str = "esp32-sim", duplicate: bool = False) -> None:
-        """Utilitas uji cepat publish 1 transaksi tap (dan opsional duplikasi QoS 1)."""
-        self.client.connect(self.broker_host, self.broker_port, keepalive=self.keepalive)
-        self.client.loop_start()
-        if not self._connected.wait(timeout=10):
+        """
+        Utilitas uji cepat publish 1 transaksi tap (dan opsional duplikasi QoS 1).
+        Menggunakan klien publisher terpisah agar TIDAK ikut subscribe topik tap
+        dan tidak menyebabkan duplikasi palsu saat daemon subscriber sedang berjalan.
+        """
+        sim_connected = threading.Event()
+        resp_topic = f"{self.topic_prefix}/response/{device_id}"
+        sim_client = self._build_mqtt_client(f"himatif_sim_{os.getpid()}_{int(time.time()) % 10000}")
+
+        def _sim_on_connect(client: mqtt.Client, userdata: Any, flags: Any, reason_code: Any, properties: Any = None) -> None:
+            rc = getattr(reason_code, "value", reason_code)
+            if rc == 0:
+                sim_connected.set()
+                client.subscribe(resp_topic, qos=self.qos)
+
+        def _sim_on_message(client: mqtt.Client, userdata: Any, msg: mqtt.MQTTMessage) -> None:
+            try:
+                logger.info("[SIM RESPONSE] %s -> %s", msg.topic, msg.payload.decode("utf-8", errors="ignore"))
+            except Exception:
+                pass
+
+        sim_client.on_connect = _sim_on_connect
+        sim_client.on_message = _sim_on_message
+        sim_client.connect(self.broker_host, self.broker_port, keepalive=self.keepalive)
+        sim_client.loop_start()
+        if not sim_connected.wait(timeout=10):
             logger.error("Timeout koneksi ke EMQX Public Broker untuk simulasi.")
-            self.client.loop_stop()
+            sim_client.loop_stop()
             return
 
         t0 = now_epoch_ms()
@@ -470,19 +522,19 @@ class MqttPresensiBridge:
             "rssi": -55,
         }
         raw = json.dumps(payload, separators=(",", ":"))
-        info = self.client.publish(self.topic_tap, raw, qos=self.qos, retain=False)
+        info = sim_client.publish(self.topic_tap, raw, qos=self.qos, retain=False)
         info.wait_for_publish(timeout=5)
         logger.info("Simulasi tap terkirim: tx=%s uid=%s (%d bytes)", tx_id, uid.upper(), len(raw.encode("utf-8")))
 
         if duplicate:
             time.sleep(0.5)
-            info2 = self.client.publish(self.topic_tap, raw, qos=self.qos, retain=False)
+            info2 = sim_client.publish(self.topic_tap, raw, qos=self.qos, retain=False)
             info2.wait_for_publish(timeout=5)
             logger.info("Simulasi retransmission QoS 1 terkirim dengan tx_id identik: %s", tx_id)
 
-        time.sleep(1.5)
-        self.client.loop_stop()
-        self.client.disconnect()
+        time.sleep(2.0)
+        sim_client.loop_stop()
+        sim_client.disconnect()
 
 
 def main() -> None:

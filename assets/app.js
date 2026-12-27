@@ -73,6 +73,11 @@ const state = {
   pollInterval: null,
   editingStudent: null,
 };
+window.state = state;
+
+function isLateFlag(val) {
+  return val === true || val === 1 || val === '1' || val === 'true';
+}
 
 // Helper warna/badge kategori struktur organisasi HIMA
 function getCategoryBadgeClass(category) {
@@ -448,7 +453,7 @@ function renderDashboardTable(records) {
   }
 
   tbody.innerHTML = records.map((r, i) => {
-    const isLate = r.telat === true || r.telat === 1 || r.telat === 'true';
+    const isLate = isLateFlag(r.telat);
     const statusBadge = isLate
       ? `<button type="button" class="badge badge-warning font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Tepat Waktu">TELAT</button>`
       : `<button type="button" class="badge badge-success font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Telat">TEPAT WAKTU</button>`;
@@ -496,7 +501,7 @@ function updateLiveFeed(name, time, playSound = true, isLate = false) {
     return;
   }
 
-  const isLateBool = isLate === true || isLate === 1 || isLate === 'true';
+  const isLateBool = isLateFlag(isLate);
   const statusBadge = isLateBool
     ? `<span class="badge badge-warning font-mono font-bold" style="margin-left: 8px; border: 2px solid #000;">TELAT</span>`
     : `<span class="badge badge-success font-mono font-bold" style="margin-left: 8px; border: 2px solid #000;">TEPAT WAKTU</span>`;
@@ -912,7 +917,7 @@ function renderRekapTable(records, summary) {
     const pct = summary.total_mhs > 0 ? Math.round((summary.total_hadir / summary.total_mhs) * 100) : 0;
     if (elPersen) elPersen.textContent = pct + '%';
 
-    const lateCount = (records || []).filter(r => r.telat === true || r.telat === 1 || r.telat === 'true').length;
+    const lateCount = (records || []).filter(r => isLateFlag(r.telat)).length;
     if (elTelat) elTelat.textContent = lateCount;
   }
 
@@ -928,7 +933,7 @@ function renderRekapTable(records, summary) {
   }
 
   tbody.innerHTML = records.map((r, i) => {
-    const isLate = r.telat === true || r.telat === 1 || r.telat === 'true';
+    const isLate = isLateFlag(r.telat);
     const statusBadge = isLate
       ? `<button type="button" class="badge badge-warning font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Hadir Tepat Waktu">TELAT</button>`
       : `<button type="button" class="badge badge-success font-mono font-bold" onclick="toggleLogLateStatus('${r.id}')" style="cursor: pointer; border: 2px solid #000;" title="Klik untuk ubah menjadi Telat">HADIR</button>`;
@@ -1197,7 +1202,7 @@ function exportAttendanceToday(format = 'csv') {
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
       '-',
-      (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
+      isLateFlag(r.telat) ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || today,
       formatTime24Hour(r.waktu)
@@ -1237,7 +1242,7 @@ function exportAttendance(format = 'csv') {
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
       '-',
-      (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
+      isLateFlag(r.telat) ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || date,
       formatTime24Hour(r.waktu)
@@ -1280,7 +1285,7 @@ async function exportAllAttendance(format = 'csv') {
       r.nim || '-',
       r.category || studentInfo.category || 'Anggota',
       r.division || studentInfo.division || '-',
-      (r.telat === true || r.telat === 1 || r.telat === 'true') ? 'HADIR (TELAT)' : 'HADIR',
+      isLateFlag(r.telat) ? 'HADIR (TELAT)' : 'HADIR',
       formatSessionLabel(r.session_id, r.session_name),
       r.date || r.tap_date || '-',
       formatTime24Hour(r.waktu)
@@ -1577,7 +1582,10 @@ function formatEventTime(startTime, endTime) {
 }
 
 function updateActiveEventDisplay(eventData) {
-  const ev = eventData || state.activeEvent;
+  const ev = (eventData === undefined) ? state.activeEvent : eventData;
+  if (eventData !== undefined) {
+    state.activeEvent = ev;
+  }
   const badgeEl = document.getElementById('active-event-badge');
   const titleEl = document.getElementById('active-event-title');
   const dateEl  = document.getElementById('active-event-date');
@@ -1817,14 +1825,25 @@ async function deleteEvent(id) {
     if (data.success) {
       showToast(`Program kerja "${name}" berhasil dihapus`, 'success');
 
-      if (state.activeEvent && state.activeEvent.id == id) {
-        if (typeof window.publishMqttRetainedConfig === 'function') {
+      const wasActive = state.activeEvent && state.activeEvent.id == id;
+      await loadEvents();
+      loadDashboard();
+
+      if (wasActive && typeof window.publishMqttRetainedConfig === 'function') {
+        if (state.activeEvent && Number(state.activeEvent.id) > 0) {
+          window.publishMqttRetainedConfig('config/event', {
+            id: state.activeEvent.id,
+            name: state.activeEvent.name,
+            event_date: state.activeEvent.event_date,
+            start_time: state.activeEvent.start_time,
+            end_time: state.activeEvent.end_time,
+            target_audience: state.activeEvent.target_audience || 'all',
+            is_active: 1
+          });
+        } else {
           window.publishMqttRetainedConfig('config/event', { id: 0, name: 'Presensi Umum' });
         }
       }
-
-      loadEvents();
-      loadDashboard();
     } else {
       showToast(data.message || 'Gagal menghapus acara', 'danger');
     }
@@ -2448,9 +2467,9 @@ function renderMqttRecentTable(rows) {
   }
 
   tbody.innerHTML = rows.map((r) => {
-    const t0 = r.timestamp_tap !== null ? Number(r.timestamp_tap) : null;
-    const t3 = r.timestamp_database_commit !== null ? Number(r.timestamp_database_commit) : null;
-    const t4 = r.timestamp_dashboard_visible !== null ? Number(r.timestamp_dashboard_visible) : null;
+    const t0 = r.timestamp_tap !== null && r.timestamp_tap !== '' ? Number(r.timestamp_tap) : null;
+    const t3 = r.timestamp_database_commit !== null && r.timestamp_database_commit !== '' ? Number(r.timestamp_database_commit) : null;
+    const t4 = r.timestamp_dashboard_visible !== null && r.timestamp_dashboard_visible !== '' ? Number(r.timestamp_dashboard_visible) : null;
     const dbMs = (t0 !== null && t3 !== null) ? `${t3 - t0} ms` : '-';
     const e2eMs = (t0 !== null && t4 !== null) ? `${t4 - t0} ms` : '-';
     const dupBadge = Number(r.duplicate_flag) === 1

@@ -107,6 +107,10 @@ function getDB() {
             // Jika access denied pada localhost (misal .env berisi kredensial Hostinger saat run lokal)
             if (($e->getCode() == 1045 || strpos($e->getMessage(), 'Access denied') !== false) && in_array(DB_HOST, ['localhost', '127.0.0.1'])) {
                 try {
+                    $localRoot = new PDO('mysql:host=localhost;port=3306;charset=utf8mb4', 'root', '', [
+                        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    ]);
+                    $localRoot->exec("CREATE DATABASE IF NOT EXISTS `presensi` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
                     $localDsn = 'mysql:host=localhost;port=3306;dbname=presensi;charset=utf8mb4';
                     $pdo = new PDO($localDsn, 'root', '', [
                         PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
@@ -114,6 +118,7 @@ function getDB() {
                         PDO::ATTR_EMULATE_PREPARES   => false,
                     ]);
                     $pdo->exec("SET time_zone = '+07:00'");
+                    ensureDatabaseTables($pdo);
                     return $pdo;
                 } catch (Exception $localEx) {
                     // Lanjut ke penanganan error default jika fallback lokal gagal
@@ -608,7 +613,7 @@ function setCorsHeaders() {
         header('Access-Control-Allow-Credentials: true');
     }
     header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS');
-    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-Token');
+    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-CSRF-Token, X-Bridge-Secret, X-API-Key, X-Device-Key');
     if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
         http_response_code(200);
         exit;

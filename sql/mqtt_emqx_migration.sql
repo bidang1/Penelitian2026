@@ -8,13 +8,38 @@
 
 -- 1. Tambahkan kolom transaction_id (UNIQUE) pada tabel attendance
 --    untuk menjamin idempotensi transaksi pada MQTT QoS 1
-ALTER TABLE `attendance`
-  ADD COLUMN IF NOT EXISTS `transaction_id` VARCHAR(64) NULL DEFAULT NULL AFTER `id`;
+--    (Kompatibel dengan MySQL 5.7/8.0 dan MariaDB 10.x/11.x secara idempoten)
+SET @has_tx_col = (
+  SELECT COUNT(*)
+  FROM information_schema.COLUMNS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'attendance'
+    AND COLUMN_NAME = 'transaction_id'
+);
+SET @sql_add_tx_col = IF(
+  @has_tx_col = 0,
+  'ALTER TABLE `attendance` ADD COLUMN `transaction_id` VARCHAR(64) NULL DEFAULT NULL AFTER `id`',
+  'SELECT 1'
+);
+PREPARE stmt_add_tx_col FROM @sql_add_tx_col;
+EXECUTE stmt_add_tx_col;
+DEALLOCATE PREPARE stmt_add_tx_col;
 
--- Catatan: jika versi MySQL tidak mendukung ADD UNIQUE INDEX IF NOT EXISTS,
--- jalankan baris ini satu kali saja.
-ALTER TABLE `attendance`
-  ADD UNIQUE KEY `uniq_attendance_tx_id` (`transaction_id`);
+SET @has_tx_idx = (
+  SELECT COUNT(*)
+  FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA = DATABASE()
+    AND TABLE_NAME = 'attendance'
+    AND INDEX_NAME = 'uniq_attendance_tx_id'
+);
+SET @sql_add_tx_idx = IF(
+  @has_tx_idx = 0,
+  'ALTER TABLE `attendance` ADD UNIQUE KEY `uniq_attendance_tx_id` (`transaction_id`)',
+  'SELECT 1'
+);
+PREPARE stmt_add_tx_idx FROM @sql_add_tx_idx;
+EXECUTE stmt_add_tx_idx;
+DEALLOCATE PREPARE stmt_add_tx_idx;
 
 -- 2. Tabel app_settings (Single Source of Truth untuk sesi aktif, test_id, versi config)
 CREATE TABLE IF NOT EXISTS `app_settings` (

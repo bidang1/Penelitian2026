@@ -69,6 +69,23 @@ function computeDescriptiveStats(array $values): array
 }
 
 /**
+ * Normalisasi & validasi timestamp epoch ms (2020-2050).
+ */
+function normalizeMetricEpochMs($val): int
+{
+    if ($val !== null && $val !== '' && is_numeric($val)) {
+        $num = (int)$val;
+        if ($num > 0 && $num < 100000000000) {
+            $num *= 1000;
+        }
+        if ($num >= 1577836800000 && $num <= 2524608000000) {
+            return $num;
+        }
+    }
+    return nowEpochMs();
+}
+
+/**
  * Lindungi sel CSV dari formula injection (=, +, -, @, tab, CR).
  */
 function sanitizeCsvCell($val): string
@@ -322,9 +339,7 @@ if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
 
         if ($action === 'record_dashboard_visible') {
             $txId = preg_replace('/[^A-Za-z0-9._-]/', '', trim((string)($body['transaction_id'] ?? '')));
-            $t4   = isset($body['timestamp_dashboard_visible']) && is_numeric($body['timestamp_dashboard_visible'])
-                ? (int)$body['timestamp_dashboard_visible']
-                : nowEpochMs();
+            $t4   = normalizeMetricEpochMs($body['timestamp_dashboard_visible'] ?? null);
 
             if ($txId === '') {
                 sendJSON(['success' => false, 'message' => 'transaction_id tidak valid'], 400);

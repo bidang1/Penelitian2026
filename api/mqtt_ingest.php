@@ -111,7 +111,14 @@ function processMqttTap(PDO $db, array $payload): array
 
     if ($existingLog) {
         $newRetransmit = ((int)$existingLog['retransmit_count']) + 1;
-        $actualDbCount = countAttendanceByTxId($db, $txId);
+        $txRecordCount = countAttendanceByTxId($db, $txId);
+        // Untuk transaksi already_attended, record asli milik transaksi sebelumnya sehingga
+        // txId ini tidak boleh membuat record tambahan (0 tambahan -> total sesi tetap 1).
+        if ($existingLog['transaction_status'] === 'already_attended') {
+            $actualDbCount = $txRecordCount === 0 ? 1 : (1 + $txRecordCount);
+        } else {
+            $actualDbCount = $txRecordCount;
+        }
 
         $existingNotes = trim((string)($existingLog['notes_or_error_code'] ?? ''));
         $dupNote = "retransmit={$newRetransmit}";
@@ -127,15 +134,38 @@ function processMqttTap(PDO $db, array $payload): array
             SET duplicate_flag = 1,
                 retransmit_count = ?,
                 database_record_count = ?,
+                network_bytes = network_bytes + ?,
                 notes_or_error_code = ?
             WHERE id = ?
         ");
-        $stmtUpdDup->execute([$newRetransmit, $actualDbCount, $updatedNotes, $existingLog['id']]);
+        $stmtUpdDup->execute([$newRetransmit, $actualDbCount, $networkBytes, $updatedNotes, $existingLog['id']]);
 
-        // Ambil info mahasiswa untuk balasan yang konsisten ke ESP32
+        // Ambil info mahasiswa, presensi, & acara untuk balasan yang konsisten ke ESP32
         $stmtStu = $db->prepare("SELECT name, nim FROM students WHERE uid = ? LIMIT 1");
         $stmtStu->execute([$uid]);
         $stuRow = $stmtStu->fetch();
+
+        $attTelat = 0;
+        $attSessionId = null;
+        $attSessionName = null;
+        $attEventName = '';
+        try {
+            $stmtAtt = $db->prepare("
+                SELECT a.telat, a.session_id, a.session_name, e.name AS event_name
+                FROM attendance a
+                LEFT JOIN events e ON e.id = a.event_id
+                WHERE a.transaction_id = ?
+                LIMIT 1
+            ");
+            $stmtAtt->execute([$txId]);
+            $attRow = $stmtAtt->fetch();
+            if ($attRow) {
+                $attTelat = (int)($attRow['telat'] ?? 0);
+                $attSessionId = $attRow['session_id'] ?? null;
+                $attSessionName = $attRow['session_name'] ?? null;
+                $attEventName = $attRow['event_name'] ?? '';
+            }
+        } catch (\Throwable $e) {}
 
         $activeSession = getActiveSessionState($db);
 
@@ -156,8 +186,11 @@ function processMqttTap(PDO $db, array $payload): array
                 'name'                                => $stuRow['name'] ?? '',
                 'nim'                                 => $stuRow['nim'] ?? '',
                 'status'                              => $existingLog['transaction_status'],
-                'session_id'                          => $activeSession['id'],
-                'session'                             => $activeSession['name'],
+                'telat'                               => $attTelat,
+                'session_id'                          => $attSessionId ?: $activeSession['id'],
+                'session'                             => $attSessionName ?: $activeSession['name'],
+                'event_name'                          => $attEventName,
+                'server_process_ms'                   => $existingLog['server_process_ms'] !== null ? (float)$existingLog['server_process_ms'] : 0,
                 'timestamp_tap'                       => $existingLog['timestamp_tap'] !== null ? (int)$existingLog['timestamp_tap'] : $t0,
                 'timestamp_publish_or_request'        => $existingLog['timestamp_publish_or_request'] !== null ? (int)$existingLog['timestamp_publish_or_request'] : $t1,
                 'timestamp_broker_or_service_receive' => $existingLog['timestamp_broker_or_service_receive'] !== null ? (int)$existingLog['timestamp_broker_or_service_receive'] : $t2,
@@ -487,18 +520,21 @@ function processMqttTelemetry(PDO $db, array $payload): array
         ];
     }
 
-    $rttMs      = isset($payload['esp_rtt_ms']) && is_numeric($payload['esp_rtt_ms']) ? (int)$payload['esp_rtt_ms'] : null;
+    $rttMs      = isset($payload['esp_rtt_ms']) && is_numeric($payload['esp_rtt_ms']) && (int)$payload['esp_rtt_ms'] >= 0
+        ? (int)$payload['esp_rtt_ms']
+        : null;
     $freeHeap   = isset($payload['esp_free_heap']) && is_numeric($payload['esp_free_heap']) ? (int)$payload['esp_free_heap'] : null;
     $rssi       = isset($payload['esp_rssi']) && is_numeric($payload['esp_rssi']) ? (int)$payload['esp_rssi'] : null;
     $extraBytes = isset($payload['response_network_bytes']) && is_numeric($payload['response_network_bytes'])
         ? max(0, (int)$payload['response_network_bytes'])
         : 0;
 
+    // Pertahankan esp_rtt_ms pertama yang valid (COALESCE(esp_rtt_ms, ?)) agar replay tidak menimpa RTT asli dengan 0
     $stmt = $db->prepare("
         UPDATE mqtt_experiment_logs
-        SET esp_rtt_ms    = COALESCE(?, esp_rtt_ms),
-            esp_free_heap = COALESCE(?, esp_free_heap),
-            esp_rssi      = COALESCE(?, esp_rssi),
+        SET esp_rtt_ms    = COALESCE(esp_rtt_ms, ?),
+            esp_free_heap = COALESCE(esp_free_heap, ?),
+            esp_rssi      = COALESCE(esp_rssi, ?),
             network_bytes = network_bytes + ?
         WHERE transaction_id = ?
     ");

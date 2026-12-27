@@ -361,9 +361,9 @@
   window.publishMqttRetainedConfig = publishMqttRetainedConfig;
   window.toggleLogLateStatus = toggleLogLateStatus;
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initMqttClient);
-  } else {
+  if (document.readyState === 'complete') {
     initMqttClient();
+  } else {
+    document.addEventListener('DOMContentLoaded', initMqttClient);
   }
 })();
